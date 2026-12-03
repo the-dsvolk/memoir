@@ -368,6 +368,8 @@ struct MemoirCLI {
             case .stopped(let serverPath, let latency):
                 if let lost = dropped { try? store?.addReconnect(at: lost.t, reason: lost.reason, downtime: nil) }
                 if let mic = session.mic { try? store?.setMic(device: mic.device, missing: mic.missing, silence: session.micSilence?.stats) }
+                let system = session.systemAudio
+                if let system { try? store?.setSystemAudio(device: system.device, stats: system.stats) }
                 Terminal.render(transcript.finish())
                 try store?.finish(serverPath: serverPath)
                 Terminal.err("\n")
@@ -376,6 +378,15 @@ struct MemoirCLI {
                 if let mic = session.mic, let silence = session.micSilence?.stats, silence.silentSeconds > 0 {
                     Terminal.err(String(format: "mic: %@ sent only silence for %.0f s of %.0f s\n", mic.device,
                                         silence.silentSeconds, silence.micSeconds))
+                }
+                if let s = system?.stats {
+                    Terminal.err(String(format: "system audio: %.0f s from the tap (%.0f s exact zeros), %.1f s of holes filled",
+                                        s.seconds, s.silentSeconds, s.filledSeconds)
+                                 + (s.converterErrors > 0 ? ", \(s.converterErrors) converter errors" : "") + "\n")
+                    for restart in s.restarts {
+                        Terminal.err(String(format: "  tap restarted at %@: %@%@\n", durationText(restart.t), restart.reason,
+                                            restart.ok ? "" : " (failed)"))
+                    }
                 }
                 if let gate = session.echoGate?.stats {
                     try? store?.setEchoGate(gate)

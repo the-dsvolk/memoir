@@ -6,6 +6,21 @@ tags `main` and publishes the section as the GitHub Release notes.
 
 ## Unreleased
 
+- **Them can't go quiet unnoticed.** On 2026-12-03 a Teams call kept only Me after 30 minutes. Teams was
+  still playing and Core Audio showed the tap running, but nothing was logged that could say why. All
+  three possible causes are now handled, and logged (DESIGN.md §4.1 #7, §5.3 #6):
+  - **Tap:** a watchdog rebuilds the system-audio tap when it stops calling back, gives buffers that
+    convert to nothing, sends only exact zeros for 20 s while another app is playing, changes format, or
+    its output device goes away or stops being the default. Holes are filled with silence, so Them stays
+    in step with Me.
+  - **Converter:** `PCMConverter` rebuilds itself after an error or a long run of empty output (mic too).
+  - **Server:** a source that sends 30 s of speech-level audio and gets no text back has its model stream
+    reset at the same point of the call. A failed model step no longer stops transcription.
+  - **Logging:** Mac: a health line every 30 s, plus every restart and why, in the unified log (`log show
+    --last 2h --predicate 'subsystem == "io.github.the-dsvolk.memoir"'`). `meeting.json` gets
+    `system_audio`. The CLI prints a summary at the end. Server: a health line per source every minute
+    (received, gaps, behind, level, partials, finals, resets), holes, resets and a summary per source at
+    stop.
 - **Choose the microphone, and know when it's dead.** A call on 2026-11-20 had no Me at all: the MacBook
   was docked with the lid closed, its built-in mic was still the default input, and with the lid shut it
   records pure silence.

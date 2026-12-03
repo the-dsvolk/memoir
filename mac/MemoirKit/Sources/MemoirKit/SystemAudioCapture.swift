@@ -7,100 +7,499 @@ import CoreAudio
 /// (DESIGN.md §4.1). The audio is taken before the speakers, so speakers or headphones don't matter.
 /// There is no API to check the permission: when "System Audio Recording" is denied, every call
 /// succeeds and the buffers are silent.
+///
+/// It looks after itself (the 2026-12-03 call lost Them after 30 minutes while Teams kept playing): a
+/// watchdog checks the tap every second and builds it again — tap, aggregate device and converter —
+/// when it stops calling back, gives buffers the converter can't turn into audio, sends only digital
+/// silence while another app is playing, changes format, or its output device goes away or stops being
+/// the default. Holes (a restart, a stall) are filled with silence by the host clock, so Them stays in
+/// step with the mic. Every 30 s a health line goes to the unified log (`Log.systemAudio`), and `stats`
+/// ends up in `meeting.json` `system_audio`.
 public final class SystemAudioCapture: @unchecked Sendable {
-    private var tapID = AudioObjectID(kAudioObjectUnknown)
-    private var aggregateID = AudioObjectID(kAudioObjectUnknown)
-    private var procID: AudioDeviceIOProcID?
-    private var continuation: AsyncStream<[Int16]>.Continuation?
-    private let queue = DispatchQueue(label: "memoir.system-audio", qos: .userInteractive)
-    /// Sees each chunk, with the host time (s) of its first sample — the echo gate's reference.
-    private let observe: (@Sendable ([Int16], Double) -> Void)?
+    public struct Restart: Sendable {
+        /// Seconds since the capture started (≈ the meeting clock).
+        public let t: Double
+        public let reason: String
+        /// False if the new tap couldn't be opened (it is retried every few seconds).
+        public let ok: Bool
+    }
+
+    public struct Stats: Sendable {
+        /// Audio that came from the tap.
+        public var seconds: Double
+        /// Of that, chunks of exact zeros.
+        public var silentSeconds: Double
+        /// Silence put in for holes (restarts, stalls).
+        public var filledSeconds: Double
+        public var converterErrors: Int
+        public var converterRebuilds: Int
+        public var restarts: [Restart]
+    }
+
+    /// Seconds between health lines in the log.
+    var statsInterval: Double = 30
+    /// Wait before trying again when a restart couldn't open the tap.
+    var reopenDelay: Double = 2
 
     /// Name of the output device the tap is attached to, and the tap's native format — for display.
     public private(set) var outputDeviceName = ""
     public private(set) var tapFormat = ""
 
+    /// Sees each chunk, with the host time (s) of its first sample — the echo gate's reference.
+    private let observe: (@Sendable ([Int16], Double) -> Void)?
+    private let ioQueue = DispatchQueue(label: "memoir.system-audio", qos: .userInteractive)
+    private let control = DispatchQueue(label: "memoir.system-audio.control", qos: .userInitiated)
+    private let controlKey = DispatchSpecificKey<Bool>()
+
+    private struct Tap {
+        var tapID = AudioObjectID(kAudioObjectUnknown)
+        var aggregateID = AudioObjectID(kAudioObjectUnknown)
+        var procID: AudioDeviceIOProcID?
+        var outputID = AudioDeviceID(kAudioObjectUnknown)
+        var outputName = ""
+        var sampleRate = 0.0
+        var channels: UInt32 = 0
+        var converter: PCMConverter?
+    }
+
+    // Control queue only.
+    private var tap: Tap?
+    private var timer: DispatchSourceTimer?
+    private var continuation: AsyncStream<[Int16]>.Continuation?
+    private var watchdog = TapWatchdog()
+    private var startedAt = 0.0
+    private var lastStatsLog = 0.0
+    private var nextReopen: Double?
+    private var failedReopens = 0
+    private var stopped = false
+    private var closedConverters = PCMConverter.Stats()  // summed over taps already closed
+
+    // Shared with the audio callback: under `lock`.
+    private let lock = NSLock()
+    private var generation = 0  // callbacks from an older tap are ignored
+    private var health = Health()
+    private var filler = GapFiller()
+    private var totals = Totals()
+    private var window = Totals()
+    private var restarts: [Restart] = []
+
+    private struct Health {
+        var openedAt = 0.0
+        var lastCallback = 0.0
+        var lastSamples = 0.0
+        var callbacks = 0  // since the tap was opened
+        var silentSince: Double?
+    }
+
+    private struct Totals {
+        var samples = 0
+        var silent = 0
+        var filled = 0
+        var callbacks = 0
+        var peak: Int32 = 0
+        var sumsq = 0.0
+    }
+
     public init(observe: (@Sendable ([Int16], Double) -> Void)? = nil) {
         self.observe = observe
-    }
-
-    public func start() throws -> AsyncStream<[Int16]> {
-        let ownProcess = CoreAudioProperty.processObject(pid: getpid())
-        let tap = CATapDescription(stereoGlobalTapButExcludeProcesses: ownProcess.map { [$0] } ?? [])
-        tap.name = "memoir"
-        tap.isPrivate = true
-        tap.muteBehavior = .unmuted  // keep playing to the speakers
-        try check(AudioHardwareCreateProcessTap(tap, &tapID), "create the process tap")
-
-        var description = try CoreAudioProperty.get(tapID, kAudioTapPropertyFormat, AudioStreamBasicDescription())
-        guard let format = AVAudioFormat(streamDescription: &description) else {
-            throw MemoirError.converter("tap format \(description)")
-        }
-        tapFormat = "\(Int(format.sampleRate)) Hz, \(format.channelCount) ch"
-
-        let outputID = try CoreAudioProperty.get(AudioObjectID(kAudioObjectSystemObject),
-                                                 kAudioHardwarePropertyDefaultOutputDevice, AudioDeviceID())
-        let outputUID = try CoreAudioProperty.string(outputID, kAudioDevicePropertyDeviceUID)
-        outputDeviceName = (try? CoreAudioProperty.string(outputID, kAudioObjectPropertyName)) ?? outputUID
-
-        let aggregate: [String: Any] = [
-            kAudioAggregateDeviceNameKey: "memoir-tap",
-            kAudioAggregateDeviceUIDKey: UUID().uuidString,
-            kAudioAggregateDeviceMainSubDeviceKey: outputUID,
-            kAudioAggregateDeviceIsPrivateKey: true,  // required for TapAutoStart
-            kAudioAggregateDeviceIsStackedKey: false,
-            kAudioAggregateDeviceTapAutoStartKey: true,
-            kAudioAggregateDeviceSubDeviceListKey: [[kAudioSubDeviceUIDKey: outputUID]],
-            kAudioAggregateDeviceTapListKey: [[kAudioSubTapDriftCompensationKey: true,
-                                              kAudioSubTapUIDKey: tap.uuid.uuidString]],
-        ]
-        try check(AudioHardwareCreateAggregateDevice(aggregate as CFDictionary, &aggregateID),
-                  "create the aggregate device")
-
-        let converter = try PCMConverter(inputFormat: format)
-        let (stream, continuation) = AsyncStream.makeStream(of: [Int16].self, bufferingPolicy: .unbounded)
-        self.continuation = continuation
-        let observe = observe
-        try check(AudioDeviceCreateIOProcIDWithBlock(&procID, aggregateID, queue) { _, input, inputTime, _, _ in
-            guard let buffer = AVAudioPCMBuffer(pcmFormat: format, bufferListNoCopy: input, deallocator: nil)
-            else { return }
-            let samples = converter.convert(buffer)
-            guard !samples.isEmpty else { return }
-            if let observe {
-                let stamp = inputTime.pointee
-                observe(samples, HostTime.seconds(stamp.mFlags.contains(.hostTimeValid) ? stamp.mHostTime : nil))
-            }
-            continuation.yield(samples)
-        }, "create the IO proc")
-        try check(AudioDeviceStart(aggregateID, procID), "start the aggregate device")
-        return stream
-    }
-
-    public func stop() {
-        if let procID {
-            AudioDeviceStop(aggregateID, procID)
-            AudioDeviceDestroyIOProcID(aggregateID, procID)
-            self.procID = nil
-        }
-        if aggregateID != kAudioObjectUnknown {
-            AudioHardwareDestroyAggregateDevice(aggregateID)
-            aggregateID = AudioObjectID(kAudioObjectUnknown)
-        }
-        if tapID != kAudioObjectUnknown {
-            AudioHardwareDestroyProcessTap(tapID)
-            tapID = AudioObjectID(kAudioObjectUnknown)
-        }
-        continuation?.finish()
-        continuation = nil
+        control.setSpecific(key: controlKey, value: true)
     }
 
     deinit { stop() }
 
-    private func check(_ status: OSStatus, _ what: String) throws {
-        if status != noErr {
-            stop()
-            throw MemoirError.coreAudio(what: what, status: status)
+    public func start() throws -> AsyncStream<[Int16]> {
+        let (stream, continuation) = AsyncStream.makeStream(of: [Int16].self, bufferingPolicy: .unbounded)
+        try onControl {
+            self.continuation = continuation
+            startedAt = Self.now
+            lastStatsLog = startedAt
+            do {
+                tap = try open()
+            } catch {
+                continuation.finish()
+                self.continuation = nil
+                throw error
+            }
+            let timer = DispatchSource.makeTimerSource(queue: control)
+            timer.schedule(deadline: .now() + 1, repeating: 1, leeway: .milliseconds(100))
+            timer.setEventHandler { [weak self] in self?.tick() }
+            timer.resume()
+            self.timer = timer
         }
+        let device = outputDeviceName, format = tapFormat
+        Log.systemAudio.notice("system audio: tap started on \(device, privacy: .public) (\(format, privacy: .public))")
+        return stream
+    }
+
+    public func stop() {
+        onControl {
+            guard !stopped else { return }
+            stopped = true
+            timer?.cancel()
+            timer = nil
+            logStats(now: Self.now)
+            lock.withLock { generation += 1 }
+            if let tap { close(tap) }
+            tap = nil
+            let s = statsLocked()
+            Log.systemAudio.notice("system audio: stopped — \(s.seconds, format: .fixed(precision: 1), privacy: .public) s of audio, \(s.silentSeconds, format: .fixed(precision: 1), privacy: .public) s digital silence, \(s.filledSeconds, format: .fixed(precision: 1), privacy: .public) s filled, \(s.restarts.count, privacy: .public) restarts, \(s.converterErrors, privacy: .public) converter errors")
+            continuation?.finish()
+            continuation = nil
+        }
+    }
+
+    /// What happened to the capture so far — for `meeting.json`.
+    public var stats: Stats { onControl { statsLocked() } }
+
+    // MARK: - Watchdog
+
+    private func tick() {
+        guard !stopped else { return }
+        let now = Self.now
+        if let current = tap {
+            let h = lock.withLock { health }
+            let observation = TapWatchdog.Observation(
+                now: now, lastCallback: h.lastCallback, lastSamples: h.lastSamples, callbacks: h.callbacks,
+                silentSince: h.silentSince,
+                othersPlaying: h.silentSince == nil ? nil : CoreAudioProperty.playingProcess(),
+                deviceProblem: deviceProblem(current),
+                converterRebuilds: current.converter?.stats.rebuilds ?? 0)
+            if let reason = watchdog.check(observation) { restart(because: reason, now: now) }
+        } else if let due = nextReopen, now >= due {
+            restart(because: "the last restart couldn't open the tap", now: now, reopening: true)
+        }
+        if now - lastStatsLog >= statsInterval { logStats(now: now) }
+    }
+
+    /// Why the tap's device can't be trusted any more, if it can't.
+    private func deviceProblem(_ tap: Tap) -> String? {
+        if let current = try? CoreAudioProperty.get(AudioObjectID(kAudioObjectSystemObject),
+                                                    kAudioHardwarePropertyDefaultOutputDevice, AudioDeviceID()),
+           current != tap.outputID {
+            let name = (try? CoreAudioProperty.string(current, kAudioObjectPropertyName)) ?? "device \(current)"
+            return "the default output changed from \(tap.outputName) to \(name)"
+        }
+        let alive = try? CoreAudioProperty.get(tap.aggregateID, kAudioDevicePropertyDeviceIsAlive, UInt32(0))
+        if alive != 1 { return "the tap's aggregate device is gone" }
+        if let format = try? CoreAudioProperty.get(tap.tapID, kAudioTapPropertyFormat, AudioStreamBasicDescription()),
+           format.mSampleRate != tap.sampleRate || format.mChannelsPerFrame != tap.channels {
+            return "the tap's format changed from \(Int(tap.sampleRate)) Hz \(tap.channels) ch to "
+                + "\(Int(format.mSampleRate)) Hz \(format.mChannelsPerFrame) ch"
+        }
+        return nil
+    }
+
+    private func restart(because reason: String, now: Double, reopening: Bool = false) {
+        if let old = tap {
+            lock.withLock { generation += 1 }
+            close(old)
+            tap = nil
+        }
+        do {
+            tap = try open()
+            nextReopen = nil
+            let note = reopening ? " (after \(failedReopens) failed attempts)" : ""
+            failedReopens = 0
+            record(Restart(t: now - startedAt, reason: reason + note, ok: true))
+            let n = lock.withLock { restarts.count }
+            let device = outputDeviceName, format = tapFormat
+            Log.systemAudio.error("system audio: restarted the tap (#\(n, privacy: .public)): \(reason, privacy: .public)\(note, privacy: .public) — now on \(device, privacy: .public), \(format, privacy: .public)")
+        } catch {
+            nextReopen = now + reopenDelay
+            failedReopens += 1
+            if !reopening { record(Restart(t: now - startedAt, reason: reason, ok: false)) }
+            if failedReopens == 1 || failedReopens % 30 == 0 {
+                Log.systemAudio.error("system audio: couldn't restart the tap (\(reason, privacy: .public)): \(String(describing: error), privacy: .public) — trying again every \(self.reopenDelay, privacy: .public) s")
+            }
+        }
+    }
+
+    private func record(_ restart: Restart) {
+        lock.withLock { restarts.append(restart) }
+    }
+
+    private func logStats(now: Double) {
+        let span = now - lastStatsLog
+        lastStatsLog = now
+        let (w, restartCount) = lock.withLock { () -> (Totals, Int) in
+            defer { window = Totals() }
+            return (window, restarts.count)
+        }
+        let rate = Double(Wire.sampleRate)
+        let seconds = Double(w.samples) / rate
+        let silent = w.samples > 0 ? 100 * Double(w.silent) / Double(w.samples) : 0
+        let peak = Self.dbfs(peak: w.peak)
+        let level = Self.dbfs(sumsq: w.sumsq, count: w.samples)
+        let filled = Double(w.filled) / rate
+        let converter = converterStats()
+        let device = tap?.outputName ?? "no tap", format = tapFormat
+        Log.systemAudio.notice("system audio: last \(span, format: .fixed(precision: 0), privacy: .public) s — \(seconds, format: .fixed(precision: 1), privacy: .public) s audio in \(w.callbacks, privacy: .public) callbacks, \(silent, format: .fixed(precision: 0), privacy: .public)% digital silence, peak \(peak, format: .fixed(precision: 0), privacy: .public) dBFS, level \(level, format: .fixed(precision: 0), privacy: .public) dBFS, \(filled, format: .fixed(precision: 1), privacy: .public) s filled; converter errors \(converter.errors, privacy: .public), rebuilds \(converter.rebuilds, privacy: .public); restarts \(restartCount, privacy: .public); \(device, privacy: .public), \(format, privacy: .public)")
+    }
+
+    private func converterStats() -> PCMConverter.Stats {
+        var s = closedConverters
+        if let current = tap?.converter?.stats {
+            s.errors += current.errors
+            s.rebuilds += current.rebuilds
+            s.lastError = current.lastError ?? s.lastError
+        }
+        return s
+    }
+
+    private func statsLocked() -> Stats {
+        let converter = converterStats()
+        let rate = Double(Wire.sampleRate)
+        return lock.withLock {
+            Stats(seconds: Double(totals.samples) / rate, silentSeconds: Double(totals.silent) / rate,
+                  filledSeconds: Double(totals.filled) / rate, converterErrors: converter.errors,
+                  converterRebuilds: converter.rebuilds, restarts: restarts)
+        }
+    }
+
+    // MARK: - The tap
+
+    /// Builds a tap, its aggregate device, a converter and the IO proc, and starts them. Control queue.
+    private func open() throws -> Tap {
+        let gen = lock.withLock { () -> Int in
+            generation += 1
+            let now = Self.now
+            health = Health(openedAt: now, lastCallback: now, lastSamples: now, callbacks: 0,
+                            silentSince: health.silentSince)
+            return generation
+        }
+        var built = Tap()
+        do {
+            let ownProcess = CoreAudioProperty.processObject(pid: getpid())
+            let description = CATapDescription(stereoGlobalTapButExcludeProcesses: ownProcess.map { [$0] } ?? [])
+            description.name = "memoir"
+            description.isPrivate = true
+            description.muteBehavior = .unmuted  // keep playing to the speakers
+            try check(AudioHardwareCreateProcessTap(description, &built.tapID), "create the process tap")
+
+            var asbd = try CoreAudioProperty.get(built.tapID, kAudioTapPropertyFormat, AudioStreamBasicDescription())
+            guard let format = AVAudioFormat(streamDescription: &asbd) else {
+                throw MemoirError.converter("tap format \(asbd)")
+            }
+            built.sampleRate = asbd.mSampleRate
+            built.channels = asbd.mChannelsPerFrame
+
+            built.outputID = try CoreAudioProperty.get(AudioObjectID(kAudioObjectSystemObject),
+                                                       kAudioHardwarePropertyDefaultOutputDevice, AudioDeviceID())
+            let outputUID = try CoreAudioProperty.string(built.outputID, kAudioDevicePropertyDeviceUID)
+            built.outputName = (try? CoreAudioProperty.string(built.outputID, kAudioObjectPropertyName)) ?? outputUID
+
+            let aggregate: [String: Any] = [
+                kAudioAggregateDeviceNameKey: "memoir-tap",
+                kAudioAggregateDeviceUIDKey: UUID().uuidString,
+                kAudioAggregateDeviceMainSubDeviceKey: outputUID,
+                kAudioAggregateDeviceIsPrivateKey: true,  // required for TapAutoStart
+                kAudioAggregateDeviceIsStackedKey: false,
+                kAudioAggregateDeviceTapAutoStartKey: true,
+                kAudioAggregateDeviceSubDeviceListKey: [[kAudioSubDeviceUIDKey: outputUID]],
+                kAudioAggregateDeviceTapListKey: [[kAudioSubTapDriftCompensationKey: true,
+                                                  kAudioSubTapUIDKey: description.uuid.uuidString]],
+            ]
+            try check(AudioHardwareCreateAggregateDevice(aggregate as CFDictionary, &built.aggregateID),
+                      "create the aggregate device")
+
+            let converter = try PCMConverter(inputFormat: format)
+            built.converter = converter
+            guard let continuation else { throw MemoirError.disconnected }
+            try check(AudioDeviceCreateIOProcIDWithBlock(&built.procID, built.aggregateID, ioQueue) {
+                [weak self] _, input, inputTime, _, _ in
+                self?.received(input, at: inputTime, generation: gen, format: format, converter: converter,
+                               to: continuation)
+            }, "create the IO proc")
+            try check(AudioDeviceStart(built.aggregateID, built.procID), "start the aggregate device")
+        } catch {
+            close(built)
+            throw error
+        }
+        outputDeviceName = built.outputName
+        tapFormat = "\(Int(built.sampleRate)) Hz, \(built.channels) ch"
+        return built
+    }
+
+    private func close(_ tap: Tap) {
+        if let procID = tap.procID {
+            AudioDeviceStop(tap.aggregateID, procID)
+            AudioDeviceDestroyIOProcID(tap.aggregateID, procID)
+        }
+        if tap.aggregateID != kAudioObjectUnknown { AudioHardwareDestroyAggregateDevice(tap.aggregateID) }
+        if tap.tapID != kAudioObjectUnknown { AudioHardwareDestroyProcessTap(tap.tapID) }
+        if let s = tap.converter?.stats {
+            closedConverters.errors += s.errors
+            closedConverters.rebuilds += s.rebuilds
+            closedConverters.lastError = s.lastError ?? closedConverters.lastError
+        }
+    }
+
+    /// The IO proc, on the audio queue.
+    private func received(_ input: UnsafePointer<AudioBufferList>, at inputTime: UnsafePointer<AudioTimeStamp>,
+                          generation gen: Int, format: AVAudioFormat, converter: PCMConverter,
+                          to continuation: AsyncStream<[Int16]>.Continuation) {
+        let samples: [Int16]
+        if let buffer = AVAudioPCMBuffer(pcmFormat: format, bufferListNoCopy: input, deallocator: nil) {
+            samples = converter.convert(buffer)
+        } else {
+            samples = []
+        }
+        let now = Self.now
+        let stamp = inputTime.pointee
+        let host = HostTime.seconds(stamp.mFlags.contains(.hostTimeValid) ? stamp.mHostTime : nil)
+        var peak: Int32 = 0
+        var sumsq = 0.0
+        for sample in samples {
+            let v = Int32(sample)
+            peak = max(peak, abs(v))
+            sumsq += Double(v * v)
+        }
+        var firstAfter: Double?
+        let fill = lock.withLock { () -> Int? in
+            guard gen == generation else { return nil }
+            if health.callbacks == 0 { firstAfter = now - health.openedAt }
+            health.lastCallback = now
+            health.callbacks += 1
+            window.callbacks += 1
+            totals.callbacks += 1
+            guard !samples.isEmpty else { return nil }
+            health.lastSamples = now
+            if peak == 0 {
+                if health.silentSince == nil { health.silentSince = now }
+            } else {
+                health.silentSince = nil
+            }
+            let fill = filler.silenceBefore(chunkAt: host, samples: samples.count)
+            for i in [0, 1] {
+                var t = i == 0 ? totals : window
+                t.samples += samples.count
+                if peak == 0 { t.silent += samples.count }
+                t.filled += fill
+                t.peak = max(t.peak, peak)
+                t.sumsq += sumsq
+                if i == 0 { totals = t } else { window = t }
+            }
+            return fill
+        }
+        if let firstAfter {
+            Log.systemAudio.notice("system audio: first callback from the tap \(firstAfter, format: .fixed(precision: 2), privacy: .public) s after it opened")
+        }
+        guard let fill else { return }
+        if fill > 0 { continuation.yield([Int16](repeating: 0, count: fill)) }
+        observe?(samples, host)
+        continuation.yield(samples)
+    }
+
+    private func check(_ status: OSStatus, _ what: String) throws {
+        if status != noErr { throw MemoirError.coreAudio(what: what, status: status) }
+    }
+
+    /// Runs `body` on the control queue — inline if already there (e.g. `deinit` from a timer tick).
+    private func onControl<T>(_ body: () throws -> T) rethrows -> T {
+        if DispatchQueue.getSpecific(key: controlKey) == true { return try body() }
+        return try control.sync(execute: body)
+    }
+
+    static var now: Double { ProcessInfo.processInfo.systemUptime }
+
+    static func dbfs(peak: Int32) -> Double {
+        peak > 0 ? 20 * log10(Double(peak) / 32768) : -120
+    }
+
+    static func dbfs(sumsq: Double, count: Int) -> Double {
+        guard count > 0, sumsq > 0 else { return -120 }
+        return max(-120, 10 * log10(sumsq / Double(count) / (32768 * 32768)))
+    }
+}
+
+/// Keeps a stream on the host clock: when a chunk starts later than the previous one ended (a restart,
+/// a stall), says how much silence to put in first, so the source stays in step with the others.
+struct GapFiller {
+    /// Smaller holes are left alone (clock jitter).
+    var minGap = 0.25
+    /// Larger ones are taken for a bad timestamp and ignored.
+    var maxGap = 900.0
+    private(set) var expectedNext: Double?
+
+    /// Samples of silence to insert before a chunk of `samples` samples whose first one is at `time` (host s).
+    mutating func silenceBefore(chunkAt time: Double, samples: Int) -> Int {
+        let rate = Double(Wire.sampleRate)
+        defer { expectedNext = time + Double(samples) / rate }
+        guard let expected = expectedNext else { return 0 }
+        let gap = time - expected
+        guard gap >= minGap, gap <= maxGap else { return 0 }
+        return Int((gap * rate).rounded())
+    }
+}
+
+/// Decides when the system-audio tap has to be built again. Pure logic: the capture feeds it one
+/// observation a second.
+struct TapWatchdog {
+    struct Observation {
+        var now: Double
+        /// When the IO proc last ran (or the tap was opened).
+        var lastCallback: Double
+        /// When the converter last gave audio (or the tap was opened).
+        var lastSamples: Double
+        /// IO proc calls since the tap was opened.
+        var callbacks: Int
+        /// Since when every chunk has been exact zeros; nil if the last one had sound.
+        var silentSince: Double?
+        /// Another app playing audio (its name), nil if none — only looked up while silent.
+        var othersPlaying: String?
+        /// The output device changed or went away, or the tap's format changed.
+        var deviceProblem: String?
+        /// Converter rebuilds since the tap was opened.
+        var converterRebuilds: Int
+    }
+
+    /// No callbacks (or no audio from them) for this long → restart. Doubles while restarts don't help.
+    var stallLimit = 3.0
+    var maxStallLimit = 60.0
+    /// A tap that hasn't called back even once gets at least this long.
+    var startupGrace = 10.0
+    /// Exact zeros for this long while another app plays → restart. Doubles while it stays silent:
+    /// a muted call can play pure silence, and a restart that changes nothing shouldn't repeat often.
+    var silenceLimit = 20.0
+    var maxSilenceLimit = 320.0
+    /// This many converter rebuilds on one tap → restart (the tap's buffers may not match its format).
+    var converterLimit = 3
+
+    private var stall: Double?
+    private var silence: Double?
+    private var lastSilenceRestart: Double?
+
+    mutating func check(_ o: Observation) -> String? {
+        if o.callbacks > 0, o.now - o.lastSamples < stallLimit { stall = nil }
+        if o.silentSince == nil {
+            silence = nil
+            lastSilenceRestart = nil
+        }
+        if let problem = o.deviceProblem { return problem }
+        let backoff = stall ?? stallLimit
+        // A new tap can take a few seconds to deliver its first buffer (seen at a CLI start).
+        let stallAfter = o.callbacks == 0 ? max(backoff, startupGrace) : backoff
+        if o.now - o.lastCallback >= stallAfter {
+            stall = min(2 * backoff, maxStallLimit)
+            return String(format: "no callbacks from the tap for %.0f s", o.now - o.lastCallback)
+        }
+        if o.now - o.lastSamples >= stallAfter {
+            stall = min(2 * backoff, maxStallLimit)
+            return String(format: "the tap calls back but the converter gave no audio for %.0f s", o.now - o.lastSamples)
+        }
+        if o.converterRebuilds >= converterLimit {
+            return "the converter had to be rebuilt \(o.converterRebuilds) times"
+        }
+        if let since = o.silentSince, let player = o.othersPlaying {
+            let limit = silence ?? silenceLimit
+            let from = max(since, lastSilenceRestart ?? since)
+            if o.now - from >= limit {
+                silence = min(2 * limit, maxSilenceLimit)
+                lastSilenceRestart = o.now
+                return String(format: "only digital silence for %.0f s while %@ is playing", o.now - since, player)
+            }
+        }
+        return nil
     }
 }
 
@@ -130,6 +529,16 @@ enum CoreAudioProperty {
         return value.takeRetainedValue() as String
     }
 
+    static func objects(_ object: AudioObjectID, _ selector: AudioObjectPropertySelector) -> [AudioObjectID] {
+        var address = address(selector)
+        var size: UInt32 = 0
+        guard AudioObjectGetPropertyDataSize(object, &address, 0, nil, &size) == noErr, size > 0 else { return [] }
+        var ids = [AudioObjectID](repeating: AudioObjectID(kAudioObjectUnknown),
+                                  count: Int(size) / MemoryLayout<AudioObjectID>.size)
+        guard AudioObjectGetPropertyData(object, &address, 0, nil, &size, &ids) == noErr else { return [] }
+        return Array(ids.prefix(Int(size) / MemoryLayout<AudioObjectID>.size))
+    }
+
     /// The Core Audio process object for a PID, or nil if that process isn't known to Core Audio.
     static func processObject(pid: pid_t) -> AudioObjectID? {
         var address = address(kAudioHardwarePropertyTranslatePIDToProcessObject)
@@ -139,5 +548,18 @@ enum CoreAudioProperty {
         let status = AudioObjectGetPropertyData(AudioObjectID(kAudioObjectSystemObject), &address,
                                                 UInt32(MemoryLayout<pid_t>.size), &pid, &size, &object)
         return status == noErr && object != kAudioObjectUnknown ? object : nil
+    }
+
+    /// Another process playing audio right now (its bundle ID, or its PID), or nil if none.
+    static func playingProcess() -> String? {
+        let me = getpid()
+        for process in objects(AudioObjectID(kAudioObjectSystemObject), kAudioHardwarePropertyProcessObjectList) {
+            guard (try? get(process, kAudioProcessPropertyIsRunningOutput, UInt32(0))) == 1 else { continue }
+            let pid = (try? get(process, kAudioProcessPropertyPID, pid_t(0))) ?? 0
+            if pid == me { continue }
+            if let id = try? string(process, kAudioProcessPropertyBundleID), !id.isEmpty { return id }
+            return "pid \(pid)"
+        }
+        return nil
     }
 }

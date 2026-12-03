@@ -121,6 +121,18 @@ Two **capture modes**, picked in the menu bar:
    `kAudioTapPropertyDescription` on the live tap. **Rebuild** the aggregate when the default output
    device changes (`kAudioHardwarePropertyDefaultOutputDevice` listener — AirPods).
 6. **Fallback:** a global tap excluding memoir's own process (captures all system audio).
+7. **Self-healing (built, 2026-12-03).** A call lost Them after 30 minutes while Teams kept playing and
+   Core Audio showed the tap running, with nothing logged. Now a watchdog checks the tap every second
+   and rebuilds tap + aggregate + converter when: there are no callbacks for 3 s (10 s for a new tap: the
+   first buffer of a cold start took 3.9 s); callbacks come but the converter gives no audio; the converter
+   was rebuilt 3 times; exact zeros for 20 s **while another process has `IsRunningOutput`** (doubling to
+   320 s while it stays silent: a muted call can play pure zeros); the default output changes, the
+   aggregate stops being alive, or the tap's format changes. `PCMConverter` rebuilds its
+   `AVAudioConverter` after an `.error` or 50 non-empty buffers with no output. Holes (a restart, a stall)
+   are filled with silence from the IOProc's host time, so Them stays aligned with Me. A health line goes
+   to the unified log every 30 s (`subsystem == "io.github.the-dsvolk.memoir"`, category `system-audio`;
+   notice level, so it's kept) and `meeting.json` gets `system_audio {device, audio_s, silent_s, filled_s,
+   converter_errors, converter_rebuilds, restarts[{t, reason, ok}]}`.
 
 ### 4.2 Microphone ("Me")
 
@@ -490,6 +502,14 @@ For each `(meeting, source)`:
    0.25 s of audio (silence counts) **and** some zero padding: `return_tail_result` emits the words in
    that padding (often the final "."), and a near-empty frame is skipped (INSTALL.md #5). Any partial
    still open then becomes a final.
+6. **Stall reset and health (2026-12-03).** A source's stream that takes in 30 s of frames at speech level
+   (RMS ≥ −45 dBFS) with no partial or final at all is **reset**. The server ends it with a short silent
+   last frame and starts a new pipeline stream for the source at the same point. The new stream's
+   timestamps are offset by where it started, its open partial is kept as a final, and the limit doubles
+   to 240 s (music isn't speech). Every 60 s of call, the journal gets one line per source: audio received,
+   gaps filled, how far it is behind the others, level, % loud, partials, finals and resets. Holes of 1 s or
+   more are logged when they're filled, and there's a per-source summary at stop. A failed model step is
+   logged and skipped instead of ending the pump.
 
 ### 5.4 Concurrency
 
