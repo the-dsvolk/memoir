@@ -380,8 +380,9 @@ struct MemoirCLI {
                                         silence.silentSeconds, silence.micSeconds))
                 }
                 if let s = system?.stats {
-                    Terminal.err(String(format: "system audio: %.0f s from the tap (%.0f s exact zeros), %.1f s of holes filled",
-                                        s.seconds, s.silentSeconds, s.filledSeconds)
+                    Terminal.err(String(format: "system audio: %.0f s from the tap (%.0f s exact zeros), %.1f s of holes filled, read at %.0f Hz",
+                                        s.seconds, s.silentSeconds, s.filledSeconds, s.sampleRate)
+                                 + (s.measuredRate.map { String(format: " (measured %.0f Hz)", $0) } ?? "")
                                  + (s.converterErrors > 0 ? ", \(s.converterErrors) converter errors" : "") + "\n")
                     for restart in s.restarts {
                         Terminal.err(String(format: "  tap restarted at %@: %@%@\n", durationText(restart.t), restart.reason,

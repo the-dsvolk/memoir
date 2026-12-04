@@ -4,7 +4,9 @@ import Testing
 @testable import MemoirKit
 
 // The 2026-12-03 call lost Them after 30 minutes while Teams kept playing: the tap, the converter and
-// the server each could have gone quiet. These cover the client side's self-healing.
+// the server each could have gone quiet. These cover the client side's self-healing — and the sample
+// rate: the tap says 48 kHz while its buffers come at the output's rate (44.1 kHz on a Yeti, 24 kHz on
+// AirPods in a call), which made Them 92 % or 50 % of real time.
 
 // MARK: - GapFiller (holes from a restart or a stall become silence, so Them stays on the mic's clock)
 
@@ -132,7 +134,10 @@ private func silent(at now: Double, since: Double, playing: String? = "com.micro
     let stats = SystemAudioCapture.Stats(
         seconds: 3600.04, silentSeconds: 12.34, filledSeconds: 0.5, converterErrors: 1, converterRebuilds: 1,
         restarts: [.init(t: 1812.26, reason: "only digital silence for 20 s while com.microsoft.teams2 is playing", ok: true)])
-    try store.setSystemAudio(device: "Dmitry’s AirPods Max", stats: stats)
+    var withRate = stats
+    withRate.sampleRate = 24000
+    withRate.measuredRate = 24001.4
+    try store.setSystemAudio(device: "Dmitry’s AirPods Max", stats: withRate)
     let data = try Data(contentsOf: store.folder.appendingPathComponent("meeting.json"))
     let json = try #require(try JSONSerialization.jsonObject(with: data) as? [String: Any])
     let system = try #require(json["system_audio"] as? [String: Any])
@@ -140,7 +145,85 @@ private func silent(at now: Double, since: Double, playing: String? = "com.micro
     #expect(system["audio_s"] as? Double == 3600)
     #expect(system["silent_s"] as? Double == 12.3)
     #expect(system["converter_errors"] as? Int == 1)
+    #expect(system["rate_hz"] as? Double == 24000)
+    #expect(system["measured_hz"] as? Double == 24001)
     let restarts = try #require(system["restarts"] as? [[String: Any]])
     #expect(restarts.first?["t"] as? Double == 1812.3)
     #expect(restarts.first?["ok"] as? Bool == true)
+}
+
+// MARK: - Sample rate (read the buffers at the rate they really have)
+
+@Test func bufferRateIsTheAggregateDevices() {
+    // What Core Audio said on 2026-12-03 with the Yeti as output: tap 48 kHz, aggregate 44.1 kHz.
+    #expect(RateCheck.bufferRate(tap: 48000, aggregate: 44100, output: 44100) == 44100)
+    #expect(RateCheck.bufferRate(tap: 48000, aggregate: 0, output: 24000) == 24000)  // aggregate unreadable
+    #expect(RateCheck.bufferRate(tap: 48000, aggregate: 0, output: 0) == 48000)
+}
+
+@Test func rateCheckFindsWrongRatesAndSnapsToStandardOnes() {
+    #expect(RateCheck.actualRate(measured: 44097, readAt: 48000) == 44100)  // Yeti read as 48 kHz
+    #expect(RateCheck.actualRate(measured: 24003, readAt: 48000) == 24000)  // AirPods in a call
+    #expect(RateCheck.actualRate(measured: 48004, readAt: 24000) == 48000)  // the call ended
+    #expect(RateCheck.actualRate(measured: 47990, readAt: 48000) == nil)  // clock drift, not a wrong rate
+    #expect(RateCheck.actualRate(measured: 44100, readAt: 44100) == nil)
+    #expect(RateCheck.actualRate(measured: 46600, readAt: 48000) == nil)  // within 3 %
+    #expect(RateCheck.actualRate(measured: 37012, readAt: 48000) == 37010)  // no standard rate near it
+    #expect(RateCheck.actualRate(measured: 0, readAt: 48000) == nil)
+}
+
+/// Callbacks of `frames` frames every `period` s from `start`, `count` of them.
+private func feed(_ meter: inout RateMeter, frames: Int, period: Double, from start: Double, count: Int) {
+    for i in 0 ..< count { meter.add(frames: frames, at: start + Double(i) * period) }
+}
+
+@Test func rateMeterMeasuresFramesPerSecondOfHostTime() throws {
+    var meter = RateMeter()
+    feed(&meter, frames: 441, period: 0.01, from: 1000, count: 901)  // 9 s at 44.1 kHz
+    #expect(meter.rate(over: 10) == nil)  // not long enough yet
+    feed(&meter, frames: 441, period: 0.01, from: 1009.01, count: 105)
+    let rate = try #require(meter.rate(over: 10))
+    #expect(abs(rate - 44100) < 1)
+    // 512-frame buffers at 24 kHz (an IO cycle isn't a round number of ms).
+    var airpods = RateMeter()
+    feed(&airpods, frames: 512, period: 512.0 / 24000, from: 50, count: 1000)
+    #expect(abs(try #require(airpods.rate(over: 10)) - 24000) < 1)
+}
+
+@Test func rateMeterStartsAgainAfterAStallOrAClockJump() throws {
+    var meter = RateMeter()
+    feed(&meter, frames: 480, period: 0.01, from: 0, count: 1100)  // 11 s at 48 kHz
+    #expect(meter.rate(over: 10) != nil)
+    meter.add(frames: 480, at: 13)  // a 2 s stall: not a slower rate
+    #expect(meter.rate(over: 10) == nil)
+    feed(&meter, frames: 480, period: 0.01, from: 13.01, count: 1010)
+    #expect(abs(try #require(meter.rate(over: 10)) - 48000) < 1)
+    meter.add(frames: 480, at: 5)  // the clock went back
+    #expect(meter.rate(over: 0.001) == nil)
+}
+
+/// `seconds` of a tone at `rate`, converted by a converter that thinks it's `readAt`.
+private func converted(rate: Double, readAt: Double, seconds: Double = 1) throws -> Int {
+    let format = AVAudioFormat(standardFormatWithSampleRate: readAt, channels: 2)!
+    let converter = try PCMConverter(inputFormat: format)
+    let chunk = AVAudioFrameCount(rate / 100)  // 10 ms of real time
+    var out = 0
+    for _ in 0 ..< Int(seconds * 100) {
+        let buffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: chunk)!
+        buffer.frameLength = chunk
+        for ch in 0 ..< 2 {
+            for i in 0 ..< Int(chunk) { buffer.floatChannelData![ch][i] = Float(sin(Double(i) / 10)) * 0.5 }
+        }
+        out += converter.convert(buffer).count
+    }
+    return out
+}
+
+@Test func readAtTheRightRateASecondStaysASecond() throws {
+    // The bug: a Yeti's 44.1 kHz read as 48 kHz gives 92 % of the audio, AirPods' 24 kHz gives 50 %.
+    #expect(abs(try converted(rate: 44100, readAt: 48000) - 14700) < 200)
+    #expect(abs(try converted(rate: 24000, readAt: 48000) - 8000) < 200)
+    // The fix: read at the buffers' own rate, a second of call is a second of audio.
+    #expect(abs(try converted(rate: 44100, readAt: 44100) - 16000) < 200)
+    #expect(abs(try converted(rate: 24000, readAt: 24000) - 16000) < 200)
 }

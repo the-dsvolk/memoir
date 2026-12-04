@@ -8,13 +8,21 @@ import CoreAudio
 /// There is no API to check the permission: when "System Audio Recording" is denied, every call
 /// succeeds and the buffers are silent.
 ///
-/// It looks after itself (the 2026-12-03 call lost Them after 30 minutes while Teams kept playing): a
-/// watchdog checks the tap every second and builds it again — tap, aggregate device and converter —
-/// when it stops calling back, gives buffers the converter can't turn into audio, sends only digital
-/// silence while another app is playing, changes format, or its output device goes away or stops being
-/// the default. Holes (a restart, a stall) are filled with silence by the host clock, so Them stays in
-/// step with the mic. Every 30 s a health line goes to the unified log (`Log.systemAudio`), and `stats`
-/// ends up in `meeting.json` `system_audio`.
+/// **Sample rate.** The buffers come on the aggregate device's clock, which is the output device's —
+/// 44.1 kHz on a Yeti's headphone jack, 24 kHz on AirPods while a call app uses their mic — but the tap
+/// (and the aggregate's input stream) say 48 kHz whatever the output runs at. Read as 48 kHz, Them came
+/// out at 92 % (Yeti) or 50 % (AirPods in a call) of real time, and a 14-minute call became 7 minutes of
+/// sped-up transcript (2026-11-19, 2026-12-03). So the converter takes the aggregate device's rate, the
+/// tap is rebuilt when the output's rate changes, and a meter checks the rate against the IO proc's host
+/// times (`RateMeter`, `RateCheck`).
+///
+/// It looks after itself: a watchdog checks the tap every second and builds it again — tap, aggregate
+/// device and converter — when it stops calling back, gives buffers the converter can't turn into audio,
+/// sends only digital silence while another app is playing, changes format or rate, delivers audio at a
+/// different rate than it is read at, or its output device goes away or stops being the default. Holes
+/// (a restart, a stall) are filled with silence by the host clock, so Them stays in step with the mic.
+/// Every 30 s a health line goes to the unified log (`Log.systemAudio`), and `stats` ends up in
+/// `meeting.json` `system_audio`.
 public final class SystemAudioCapture: @unchecked Sendable {
     public struct Restart: Sendable {
         /// Seconds since the capture started (≈ the meeting clock).
@@ -34,12 +42,19 @@ public final class SystemAudioCapture: @unchecked Sendable {
         public var converterErrors: Int
         public var converterRebuilds: Int
         public var restarts: [Restart]
+        /// The rate the tap's buffers were read at (Hz), and the rate they really came at, measured from
+        /// the IO proc's host times (nil until 10 s of steady callbacks).
+        public var sampleRate: Double = 0
+        public var measuredRate: Double? = nil
     }
 
     /// Seconds between health lines in the log.
     var statsInterval: Double = 30
     /// Wait before trying again when a restart couldn't open the tap.
     var reopenDelay: Double = 2
+    /// Steady callbacks needed before the measured rate is trusted; doubles after each rate restart.
+    var rateSpan: Double = 10
+    var maxRateSpan: Double = 320
 
     /// Name of the output device the tap is attached to, and the tap's native format — for display.
     public private(set) var outputDeviceName = ""
@@ -57,9 +72,23 @@ public final class SystemAudioCapture: @unchecked Sendable {
         var procID: AudioDeviceIOProcID?
         var outputID = AudioDeviceID(kAudioObjectUnknown)
         var outputName = ""
+        /// The rate the buffers are read at (the converter's input).
         var sampleRate = 0.0
+        /// What Core Audio said when the tap was opened: the tap's format, the aggregate device's and
+        /// the output device's nominal rates (0 if unreadable). A change in any of them → rebuild.
+        var tapRate = 0.0
+        var aggregateRate = 0.0
+        var outputRate = 0.0
         var channels: UInt32 = 0
         var converter: PCMConverter?
+    }
+
+    /// A rate measured on a tap that Core Audio reported wrongly: used again while the same output
+    /// reports the same rate, so a rebuild doesn't fall back to the wrong one.
+    private struct RateOverride {
+        var outputID: AudioDeviceID
+        var aggregateRate: Double
+        var rate: Double
     }
 
     // Control queue only.
@@ -73,11 +102,16 @@ public final class SystemAudioCapture: @unchecked Sendable {
     private var failedReopens = 0
     private var stopped = false
     private var closedConverters = PCMConverter.Stats()  // summed over taps already closed
+    private var rateOverride: RateOverride?
+    private var currentRateSpan: Double?  // nil: rateSpan
+    private var sampleRate = 0.0  // of the last tap opened, for stats after it's closed
+    private var measuredRate: Double?
 
     // Shared with the audio callback: under `lock`.
     private let lock = NSLock()
     private var generation = 0  // callbacks from an older tap are ignored
     private var health = Health()
+    private var meter = RateMeter()
     private var filler = GapFiller()
     private var totals = Totals()
     private var window = Totals()
@@ -164,7 +198,9 @@ public final class SystemAudioCapture: @unchecked Sendable {
                 othersPlaying: h.silentSince == nil ? nil : CoreAudioProperty.playingProcess(),
                 deviceProblem: deviceProblem(current),
                 converterRebuilds: current.converter?.stats.rebuilds ?? 0)
-            if let reason = watchdog.check(observation) { restart(because: reason, now: now) }
+            if let reason = watchdog.check(observation) ?? rateProblem(current) {
+                restart(because: reason, now: now)
+            }
         } else if let due = nextReopen, now >= due {
             restart(because: "the last restart couldn't open the tap", now: now, reopening: true)
         }
@@ -182,11 +218,41 @@ public final class SystemAudioCapture: @unchecked Sendable {
         let alive = try? CoreAudioProperty.get(tap.aggregateID, kAudioDevicePropertyDeviceIsAlive, UInt32(0))
         if alive != 1 { return "the tap's aggregate device is gone" }
         if let format = try? CoreAudioProperty.get(tap.tapID, kAudioTapPropertyFormat, AudioStreamBasicDescription()),
-           format.mSampleRate != tap.sampleRate || format.mChannelsPerFrame != tap.channels {
-            return "the tap's format changed from \(Int(tap.sampleRate)) Hz \(tap.channels) ch to "
+           format.mSampleRate != tap.tapRate || format.mChannelsPerFrame != tap.channels {
+            return "the tap's format changed from \(Int(tap.tapRate)) Hz \(tap.channels) ch to "
                 + "\(Int(format.mSampleRate)) Hz \(format.mChannelsPerFrame) ch"
         }
+        // AirPods go from 48 to 24 kHz when a call app opens their mic, without changing the device.
+        for (device, opened) in [(tap.aggregateID, tap.aggregateRate), (tap.outputID, tap.outputRate)] where opened > 0 {
+            if let now = Self.nominalRate(device), now != opened {
+                return "the output's sample rate changed from \(Int(opened)) to \(Int(now)) Hz"
+            }
+        }
         return nil
+    }
+
+    /// Why the tap's buffers are read at the wrong rate, if they are: compares the rate they really come
+    /// at (frames per second of host time) with the converter's. Remembers the measured rate for the
+    /// rebuild, and waits twice as long before the next verdict, so a rate it can't pin down doesn't
+    /// restart the tap every 10 s.
+    private func rateProblem(_ tap: Tap) -> String? {
+        let span = currentRateSpan ?? rateSpan
+        guard let measured = lock.withLock({ meter.rate(over: span) }) else { return nil }
+        measuredRate = measured
+        guard let actual = RateCheck.actualRate(measured: measured, readAt: tap.sampleRate) else {
+            currentRateSpan = nil
+            return nil
+        }
+        currentRateSpan = min(2 * span, maxRateSpan)
+        rateOverride = RateOverride(outputID: tap.outputID, aggregateRate: tap.aggregateRate, rate: actual)
+        return String(format: "the tap delivers %.0f Hz but was read as %.0f Hz (now read as %.0f Hz)",
+                      measured, tap.sampleRate, actual)
+    }
+
+    static func nominalRate(_ device: AudioObjectID) -> Double? {
+        guard let rate = try? CoreAudioProperty.get(device, kAudioDevicePropertyNominalSampleRate, Float64(0)),
+              rate > 0 else { return nil }
+        return rate
     }
 
     private func restart(because reason: String, now: Double, reopening: Bool = false) {
@@ -233,7 +299,8 @@ public final class SystemAudioCapture: @unchecked Sendable {
         let filled = Double(w.filled) / rate
         let converter = converterStats()
         let device = tap?.outputName ?? "no tap", format = tapFormat
-        Log.systemAudio.notice("system audio: last \(span, format: .fixed(precision: 0), privacy: .public) s — \(seconds, format: .fixed(precision: 1), privacy: .public) s audio in \(w.callbacks, privacy: .public) callbacks, \(silent, format: .fixed(precision: 0), privacy: .public)% digital silence, peak \(peak, format: .fixed(precision: 0), privacy: .public) dBFS, level \(level, format: .fixed(precision: 0), privacy: .public) dBFS, \(filled, format: .fixed(precision: 1), privacy: .public) s filled; converter errors \(converter.errors, privacy: .public), rebuilds \(converter.rebuilds, privacy: .public); restarts \(restartCount, privacy: .public); \(device, privacy: .public), \(format, privacy: .public)")
+        let measured = measuredRate.map { String(format: ", measured %.0f Hz", $0) } ?? ""
+        Log.systemAudio.notice("system audio: last \(span, format: .fixed(precision: 0), privacy: .public) s — \(seconds, format: .fixed(precision: 1), privacy: .public) s audio in \(w.callbacks, privacy: .public) callbacks, \(silent, format: .fixed(precision: 0), privacy: .public)% digital silence, peak \(peak, format: .fixed(precision: 0), privacy: .public) dBFS, level \(level, format: .fixed(precision: 0), privacy: .public) dBFS, \(filled, format: .fixed(precision: 1), privacy: .public) s filled; converter errors \(converter.errors, privacy: .public), rebuilds \(converter.rebuilds, privacy: .public); restarts \(restartCount, privacy: .public); \(device, privacy: .public), \(format, privacy: .public)\(measured, privacy: .public)")
     }
 
     private func converterStats() -> PCMConverter.Stats {
@@ -249,10 +316,12 @@ public final class SystemAudioCapture: @unchecked Sendable {
     private func statsLocked() -> Stats {
         let converter = converterStats()
         let rate = Double(Wire.sampleRate)
+        let (readAt, measured) = (sampleRate, measuredRate)
         return lock.withLock {
             Stats(seconds: Double(totals.samples) / rate, silentSeconds: Double(totals.silent) / rate,
                   filledSeconds: Double(totals.filled) / rate, converterErrors: converter.errors,
-                  converterRebuilds: converter.rebuilds, restarts: restarts)
+                  converterRebuilds: converter.rebuilds, restarts: restarts, sampleRate: readAt,
+                  measuredRate: measured)
         }
     }
 
@@ -265,6 +334,7 @@ public final class SystemAudioCapture: @unchecked Sendable {
             let now = Self.now
             health = Health(openedAt: now, lastCallback: now, lastSamples: now, callbacks: 0,
                             silentSince: health.silentSince)
+            meter = RateMeter()
             return generation
         }
         var built = Tap()
@@ -277,16 +347,14 @@ public final class SystemAudioCapture: @unchecked Sendable {
             try check(AudioHardwareCreateProcessTap(description, &built.tapID), "create the process tap")
 
             var asbd = try CoreAudioProperty.get(built.tapID, kAudioTapPropertyFormat, AudioStreamBasicDescription())
-            guard let format = AVAudioFormat(streamDescription: &asbd) else {
-                throw MemoirError.converter("tap format \(asbd)")
-            }
-            built.sampleRate = asbd.mSampleRate
+            built.tapRate = asbd.mSampleRate
             built.channels = asbd.mChannelsPerFrame
 
             built.outputID = try CoreAudioProperty.get(AudioObjectID(kAudioObjectSystemObject),
                                                        kAudioHardwarePropertyDefaultOutputDevice, AudioDeviceID())
             let outputUID = try CoreAudioProperty.string(built.outputID, kAudioDevicePropertyDeviceUID)
             built.outputName = (try? CoreAudioProperty.string(built.outputID, kAudioObjectPropertyName)) ?? outputUID
+            built.outputRate = Self.nominalRate(built.outputID) ?? 0
 
             let aggregate: [String: Any] = [
                 kAudioAggregateDeviceNameKey: "memoir-tap",
@@ -302,6 +370,18 @@ public final class SystemAudioCapture: @unchecked Sendable {
             try check(AudioHardwareCreateAggregateDevice(aggregate as CFDictionary, &built.aggregateID),
                       "create the aggregate device")
 
+            // The buffers have the aggregate device's rate, not the tap's (see the type's comment).
+            built.aggregateRate = Self.nominalRate(built.aggregateID) ?? 0
+            let override = rateOverride.flatMap {
+                $0.outputID == built.outputID && $0.aggregateRate == built.aggregateRate ? $0.rate : nil
+            }
+            built.sampleRate = override ?? RateCheck.bufferRate(tap: built.tapRate, aggregate: built.aggregateRate,
+                                                                output: built.outputRate)
+            asbd.mSampleRate = built.sampleRate
+            guard let format = AVAudioFormat(streamDescription: &asbd) else {
+                throw MemoirError.converter("tap format \(asbd)")
+            }
+
             let converter = try PCMConverter(inputFormat: format)
             built.converter = converter
             guard let continuation else { throw MemoirError.disconnected }
@@ -316,7 +396,9 @@ public final class SystemAudioCapture: @unchecked Sendable {
             throw error
         }
         outputDeviceName = built.outputName
+        sampleRate = built.sampleRate
         tapFormat = "\(Int(built.sampleRate)) Hz, \(built.channels) ch"
+            + (built.tapRate != built.sampleRate ? " (the tap says \(Int(built.tapRate)) Hz)" : "")
         return built
     }
 
@@ -339,14 +421,17 @@ public final class SystemAudioCapture: @unchecked Sendable {
                           generation gen: Int, format: AVAudioFormat, converter: PCMConverter,
                           to continuation: AsyncStream<[Int16]>.Continuation) {
         let samples: [Int16]
+        var frames = 0
         if let buffer = AVAudioPCMBuffer(pcmFormat: format, bufferListNoCopy: input, deallocator: nil) {
+            frames = Int(buffer.frameLength)
             samples = converter.convert(buffer)
         } else {
             samples = []
         }
         let now = Self.now
         let stamp = inputTime.pointee
-        let host = HostTime.seconds(stamp.mFlags.contains(.hostTimeValid) ? stamp.mHostTime : nil)
+        let hostValid = stamp.mFlags.contains(.hostTimeValid)
+        let host = HostTime.seconds(hostValid ? stamp.mHostTime : nil)
         var peak: Int32 = 0
         var sumsq = 0.0
         for sample in samples {
@@ -362,6 +447,7 @@ public final class SystemAudioCapture: @unchecked Sendable {
             health.callbacks += 1
             window.callbacks += 1
             totals.callbacks += 1
+            if hostValid { meter.add(frames: frames, at: host) }
             guard !samples.isEmpty else { return nil }
             health.lastSamples = now
             if peak == 0 {
@@ -432,6 +518,63 @@ struct GapFiller {
     }
 }
 
+/// How many frames per second the tap really delivers, from the IO proc's host times: the frames of
+/// every chunk but the last, over the host time from the first chunk to the last. A stall or a clock
+/// jump starts the measurement again (a hole isn't a slower rate).
+struct RateMeter {
+    /// A chunk this much later than the one before (or earlier than it) starts a new measurement.
+    var maxStep = 0.5
+    private var start: Double?
+    private var last = 0.0
+    private var frames = 0  // up to, not including, the last chunk
+    private var lastFrames = 0
+
+    mutating func add(frames n: Int, at time: Double) {
+        if start != nil, time > last, time - last <= maxStep {
+            frames += lastFrames
+        } else {
+            start = time
+            frames = 0
+        }
+        last = time
+        lastFrames = n
+    }
+
+    /// Frames per second, once the current run of callbacks covers `span` seconds.
+    func rate(over span: Double) -> Double? {
+        guard let start, last - start >= span else { return nil }
+        return Double(frames) / (last - start)
+    }
+}
+
+/// Which rate the tap's buffers have, and whether a measured rate says otherwise.
+enum RateCheck {
+    /// Measured this far (relative) from the rate the buffers are read at → they're read wrong. The
+    /// errors seen are 8 % (44.1 kHz read as 48) and 50 % (24 kHz read as 48); clock drift is < 0.1 %.
+    static let tolerance = 0.03
+    static let standardRates: [Double] = [8000, 11025, 12000, 16000, 22050, 24000, 32000, 44100, 48000,
+                                          88200, 96000, 176400, 192000]
+
+    /// The rate to read the tap's buffers at: the aggregate device's (it runs on the output device's
+    /// clock), else the output device's, else what the tap says.
+    static func bufferRate(tap: Double, aggregate: Double, output: Double) -> Double {
+        if aggregate > 0 { return aggregate }
+        if output > 0 { return output }
+        return tap
+    }
+
+    /// The rate the buffers really have if `measured` is clearly not `readAt` — the nearest standard
+    /// rate (within 2 %), else the measured one to 10 Hz — or nil if `readAt` is right.
+    static func actualRate(measured: Double, readAt: Double) -> Double? {
+        guard measured > 0, readAt > 0, abs(measured / readAt - 1) > tolerance else { return nil }
+        if let standard = standardRates.min(by: { abs($0 - measured) < abs($1 - measured) }),
+           abs(standard / measured - 1) <= 0.02 {
+            return standard
+        }
+        return (measured / 10).rounded() * 10
+    }
+}
+
 /// Decides when the system-audio tap has to be built again. Pure logic: the capture feeds it one
 /// observation a second.
 struct TapWatchdog {
@@ -447,7 +590,7 @@ struct TapWatchdog {
         var silentSince: Double?
         /// Another app playing audio (its name), nil if none — only looked up while silent.
         var othersPlaying: String?
-        /// The output device changed or went away, or the tap's format changed.
+        /// The output device changed or went away, or the tap's format or the output's rate changed.
         var deviceProblem: String?
         /// Converter rebuilds since the tap was opened.
         var converterRebuilds: Int

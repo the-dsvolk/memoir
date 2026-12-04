@@ -114,9 +114,17 @@ Two **capture modes**, picked in the menu bar:
 3. **Wrap it in a private aggregate device** (sub-device = current output device, tap list = the tap,
    drift compensation on, `TapAutoStart` on — requires the aggregate to be private), then
    `AudioDeviceCreateIOProcIDWithBlock` + `AudioDeviceStart`.
-4. **Read the format** from `kAudioTapPropertyFormat` — don't hardcode it (typically 48 kHz Float32
-   interleaved stereo). The IOProc block runs on the real-time path: it only copies into a lock-free
-   ring buffer; conversion happens on a separate queue.
+4. **Read the format** — don't hardcode it. Layout (Float32 interleaved stereo) from
+   `kAudioTapPropertyFormat`, but the **sample rate from the aggregate device**
+   (`kAudioDevicePropertyNominalSampleRate`): the buffers come on its clock, which is the output
+   device's. The tap and the aggregate's input stream say 48 kHz whatever the output runs at — measured
+   2026-12-03 with a Yeti as output: tap 48000, aggregate input stream 48000, aggregate device 44100.
+   Read at 48 kHz, Them came out at 92 % (Yeti, 44.1 kHz) or 50 % (AirPods while a call app uses their
+   mic, 24 kHz) of real time: a 14-minute call gave 7 minutes of sped-up transcript. Rebuild when the
+   output's rate changes (AirPods switch 48 ↔ 24 kHz in place), and check the rate against the IOProc's
+   host times: more than 3 % off after 10 s of steady callbacks → rebuild at the measured rate (snapped
+   to a standard one), kept for that output while it reports the same rate. The IOProc block runs on the
+   real-time path: it only copies into a lock-free ring buffer; conversion happens on a separate queue.
 5. **Retarget, don't rebuild,** when processes come and go: listen on the process-object list and set
    `kAudioTapPropertyDescription` on the live tap. **Rebuild** the aggregate when the default output
    device changes (`kAudioHardwarePropertyDefaultOutputDevice` listener — AirPods).
@@ -127,12 +135,16 @@ Two **capture modes**, picked in the menu bar:
    first buffer of a cold start took 3.9 s); callbacks come but the converter gives no audio; the converter
    was rebuilt 3 times; exact zeros for 20 s **while another process has `IsRunningOutput`** (doubling to
    320 s while it stays silent: a muted call can play pure zeros); the default output changes, the
-   aggregate stops being alive, or the tap's format changes. `PCMConverter` rebuilds its
+   aggregate stops being alive, the tap's format or the output's rate changes, or the measured rate
+   isn't the one the buffers are read at (step 4). `PCMConverter` rebuilds its
    `AVAudioConverter` after an `.error` or 50 non-empty buffers with no output. Holes (a restart, a stall)
    are filled with silence from the IOProc's host time, so Them stays aligned with Me. A health line goes
    to the unified log every 30 s (`subsystem == "io.github.the-dsvolk.memoir"`, category `system-audio`;
    notice level, so it's kept) and `meeting.json` gets `system_audio {device, audio_s, silent_s, filled_s,
-   converter_errors, converter_rebuilds, restarts[{t, reason, ok}]}`.
+   converter_errors, converter_rebuilds, rate_hz, measured_hz, restarts[{t, reason, ok}]}`. The server
+   warns when a live source brings less than 95 % of the call's time in a health window (stopped
+   sending, or the wrong rate). The 2026-12-03 Teams call that "lost Them after 30 minutes" ended its
+   Them transcript at 1811 s of 3630 s — exactly half: most likely the rate bug of step 4, not a dropout.
 
 ### 4.2 Microphone ("Me")
 

@@ -27,6 +27,7 @@ LOUD_DBFS = -45.0  # a frame at least this loud (RMS) carries speech or music, n
 STALL_S = 30.0  # loud audio with no text at all for this long → reset that source's model stream
 MAX_STALL_S = 240.0  # the limit doubles after each reset (music isn't speech), up to this
 STATS_EVERY_S = 60.0  # call seconds between health lines in the log
+BEHIND_RATIO = 0.95  # a source that brings less than this share of the call's time in a window is warned about
 GAP_LOG_S = 1.0  # a hole in a source's audio this long is logged
 
 
@@ -84,6 +85,7 @@ class Session:
         self._by_stream = {s.stream_id: (s, 0.0) for s in self.sources.values()}
         self._closing: set[int] = set()  # streams ended by a reset whose last result hasn't come back
         self._next_stats = STATS_EVERY_S
+        self._last_stats_clock = 0.0
 
     def ingest(self, source: str, sample_offset: int, pcm: bytes) -> None:
         """Add a network frame: silence fills gaps, overlap with audio already received is dropped."""
@@ -268,6 +270,8 @@ class Session:
         if clock < self._next_stats:
             return
         self._next_stats = (clock // STATS_EVERY_S + 1) * STATS_EVERY_S
+        span = clock - self._last_stats_clock
+        self._last_stats_clock = clock
         for src in self.sources.values():
             w = src.window
             behind = clock - src.next_offset / SAMPLE_RATE
@@ -276,4 +280,12 @@ class Session:
                      "loud %.0f%%, %d partials, %d finals, %d resets", self.meeting_id, src.name, clock,
                      w.received / SAMPLE_RATE, w.gap / SAMPLE_RATE, behind, dbfs(w.sumsq, w.fed), loud,
                      w.partials, w.finals, src.resets)
+            # The Mac fills its own holes with silence, so a live source that brings less than the call's
+            # time has stopped sending or is read at the wrong sample rate (44.1 kHz read as 48 → 92 %,
+            # 24 kHz AirPods in a call → 50 %; 2026-12-03).
+            brought = (w.received + w.gap) / SAMPLE_RATE
+            if not src.ended and span >= STATS_EVERY_S / 2 and brought < BEHIND_RATIO * span:
+                log.warning("meeting %s %s is falling behind: %.1f s of audio for %.0f s of call (%.0f%%) — "
+                            "stopped sending, or read at the wrong sample rate on the Mac", self.meeting_id,
+                            src.name, brought, span, 100 * brought / span)
             src.window = Window()

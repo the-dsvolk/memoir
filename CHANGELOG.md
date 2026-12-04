@@ -6,6 +6,18 @@ tags `main` and publishes the section as the GitHub Release notes.
 
 ## Unreleased
 
+- **Them at the right speed.** Them was read at 48 kHz whatever the output device ran at, so it came out
+  at 92 % of real time on a Yeti's headphone jack (44.1 kHz, most calls since 2026-11-09) and 50 % on
+  AirPods while the call app used their mic (24 kHz: 2026-11-19, 2026-12-03 — a 14-minute call became 7
+  minutes of sped-up transcript, and the summary thought the second half was missing). The tap says
+  48 kHz, but its buffers come on the aggregate device's clock, which is the output's (DESIGN.md §4.1 #4).
+  - **Mac:** the converter takes the aggregate device's rate; the tap is rebuilt when the output's rate
+    changes (AirPods switch 48 ↔ 24 kHz without changing device); a meter checks the rate against the
+    IO proc's host times and rebuilds at the measured rate if it's more than 3 % off. `meeting.json`
+    `system_audio` gets `rate_hz` and `measured_hz`; the health line and the CLI summary show both.
+  - **Server:** a warning when a live source brings less than 95 % of the call's time in a health window.
+  - The Teams call behind the next entry ended its Them transcript at 1811 s of 3630 s, exactly half: most
+    likely this bug rather than a dropout.
 - **Them can't go quiet unnoticed.** On 2026-12-03 a Teams call kept only Me after 30 minutes. Teams was
   still playing and Core Audio showed the tap running, but nothing was logged that could say why. All
   three possible causes are now handled, and logged (DESIGN.md §4.1 #7, §5.3 #6):

@@ -179,6 +179,26 @@ class HealthTest(unittest.TestCase):
         self.assertIn("me @60s: received 60.0 s", text)
 
 
+    def test_a_source_at_the_wrong_rate_is_warned_about(self):
+        # 2026-12-03: Them came at 30 s per minute (24 kHz AirPods read as 48 kHz) while Me was on time.
+        s = session(("me", "them"))
+        with self.assertLogs("memoir_asr.session", level="INFO") as logs:
+            for i in range(61):
+                s.ingest("me", i * 16000, pcm(16000))
+                s.ingest("them", i * 8000, pcm(8000))
+        warnings = [r for r in logs.records if r.levelname == "WARNING"]
+        self.assertEqual(len(warnings), 1)
+        self.assertRegex(warnings[0].getMessage(), r"them is falling behind: 29\.5 s of audio for 60 s of call \(49%\)")
+
+    def test_sources_on_time_are_not_warned_about(self):
+        s = session(("me", "them"))
+        with self.assertLogs("memoir_asr.session", level="INFO") as logs:
+            for i in range(121):
+                s.ingest("me", i * 16000, pcm(16000))
+                s.ingest("them", i * 16000 + 4000, pcm(16000))  # a quarter second apart is fine
+        self.assertFalse([r for r in logs.records if r.levelname == "WARNING"])
+
+
 class ProtocolTest(unittest.TestCase):
     def test_frame_header(self):
         source, offset, data = parse_audio_frame(HEADER.pack(1, 12345) + pcm(4))

@@ -151,7 +151,8 @@ public final class MeetingStore: @unchecked Sendable {
 
     /// The system-audio capture (Them) in `meeting.json` `system_audio`: the output device, how much
     /// audio came from the tap and how much of it was exact zeros, silence filled in for holes, converter
-    /// trouble and every restart of the tap (when, why, whether it worked).
+    /// trouble, the rate the tap was read at and the rate measured, and every restart of the tap (when,
+    /// why, whether it worked).
     public func setSystemAudio(device: String, stats: SystemAudioCapture.Stats) throws {
         func r(_ x: Double) -> Double { (x * 10).rounded() / 10 }
         try lock.withLock {
@@ -159,6 +160,8 @@ public final class MeetingStore: @unchecked Sendable {
                                         "silent_s": r(stats.silentSeconds), "filled_s": r(stats.filledSeconds),
                                         "converter_errors": stats.converterErrors,
                                         "converter_rebuilds": stats.converterRebuilds]
+            if stats.sampleRate > 0 { entry["rate_hz"] = stats.sampleRate }
+            if let measured = stats.measuredRate { entry["measured_hz"] = measured.rounded() }
             if !stats.restarts.isEmpty {
                 entry["restarts"] = stats.restarts.map { ["t": r($0.t), "reason": $0.reason, "ok": $0.ok] as [String: Any] }
             }
