@@ -357,7 +357,10 @@ final class AppModel {
         case .stopped(let serverPath, let latency):
             recordUnrecoveredDrop()
             if let gate = session?.echoGate?.stats { try? store?.setEchoGate(gate) }
-            if let mic = session?.mic { try? store?.setMic(device: mic.device, missing: mic.missing, silence: session?.micSilence?.stats) }
+            if let mic = session?.mic {
+                try? store?.setMic(device: mic.device, missing: mic.missing, silence: session?.micSilence?.stats,
+                                   capture: session?.micStats)
+            }
             if let system = session?.systemAudio { try? store?.setSystemAudio(device: system.device, stats: system.stats) }
             try? store?.finish(serverPath: serverPath)
             lastSummary = latency.summary

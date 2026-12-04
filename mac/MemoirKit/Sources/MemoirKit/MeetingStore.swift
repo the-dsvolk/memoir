@@ -137,13 +137,24 @@ public final class MeetingStore: @unchecked Sendable {
         }
     }
 
-    /// The microphone in `meeting.json` `mic`: the device, the one chosen if it wasn't connected, and how
-    /// much of the call it sent pure silence for (stretches of 30 s or more — a closed lid, a muted mic).
-    public func setMic(device: String, missing: String? = nil, silence: SilenceWatch.Stats? = nil) throws {
+    /// The microphone in `meeting.json` `mic`: the device, the one chosen if it wasn't connected, how
+    /// much of the call it sent pure silence for (stretches of 30 s or more — a closed lid, a muted mic),
+    /// how much audio came from it, silence filled in for holes, and every restart (when, why, whether it
+    /// worked).
+    public func setMic(device: String, missing: String? = nil, silence: SilenceWatch.Stats? = nil,
+                       capture: MicCapture.Stats? = nil) throws {
+        func r(_ x: Double) -> Double { (x * 10).rounded() / 10 }
         try lock.withLock {
             var mic: [String: Any] = ["device": device]
             if let missing { mic["missing"] = missing }
-            if let silence { mic["silent_s"] = (silence.silentSeconds * 10).rounded() / 10 }
+            if let silence { mic["silent_s"] = r(silence.silentSeconds) }
+            if let capture {
+                mic["audio_s"] = r(capture.seconds)
+                mic["filled_s"] = r(capture.filledSeconds)
+                if !capture.restarts.isEmpty {
+                    mic["restarts"] = capture.restarts.map { ["t": r($0.t), "reason": $0.reason, "ok": $0.ok] as [String: Any] }
+                }
+            }
             details["mic"] = mic
             try writeDetails()
         }

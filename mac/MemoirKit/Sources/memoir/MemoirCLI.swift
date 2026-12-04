@@ -367,7 +367,10 @@ struct MemoirCLI {
                 dropped = nil
             case .stopped(let serverPath, let latency):
                 if let lost = dropped { try? store?.addReconnect(at: lost.t, reason: lost.reason, downtime: nil) }
-                if let mic = session.mic { try? store?.setMic(device: mic.device, missing: mic.missing, silence: session.micSilence?.stats) }
+                if let mic = session.mic {
+                    try? store?.setMic(device: mic.device, missing: mic.missing, silence: session.micSilence?.stats,
+                                       capture: session.micStats)
+                }
                 let system = session.systemAudio
                 if let system { try? store?.setSystemAudio(device: system.device, stats: system.stats) }
                 Terminal.render(transcript.finish())
@@ -378,6 +381,13 @@ struct MemoirCLI {
                 if let mic = session.mic, let silence = session.micSilence?.stats, silence.silentSeconds > 0 {
                     Terminal.err(String(format: "mic: %@ sent only silence for %.0f s of %.0f s\n", mic.device,
                                         silence.silentSeconds, silence.micSeconds))
+                }
+                if let m = session.micStats, !m.restarts.isEmpty || m.filledSeconds > 0 {
+                    Terminal.err(String(format: "mic: %.0f s from the mic, %.1f s of holes filled\n", m.seconds, m.filledSeconds))
+                    for restart in m.restarts {
+                        Terminal.err(String(format: "  mic restarted at %@: %@%@\n", durationText(restart.t), restart.reason,
+                                            restart.ok ? "" : " (failed)"))
+                    }
                 }
                 if let s = system?.stats {
                     Terminal.err(String(format: "system audio: %.0f s from the tap (%.0f s exact zeros), %.1f s of holes filled, read at %.0f Hz",

@@ -59,8 +59,16 @@ public final class MeetingSession: @unchecked Sendable {
     public let echoGate: EchoGate?
     /// Watches the live mic for pure silence (a dead mic), for the warning and its stats at the end.
     public let micSilence: SilenceWatch?
-    /// The microphone in use once capturing, and the chosen one if it wasn't connected.
-    public var mic: (device: String, missing: String?)? { lock.withLock { micInUse } }
+    /// The microphone in use once capturing (the latest, if a restart moved it), and the chosen one if it
+    /// wasn't connected.
+    public var mic: (device: String, missing: String?)? {
+        guard let live = lock.withLock({ captures.first { $0.mic != nil }?.mic }) else { return lock.withLock { micInUse } }
+        return (live.deviceName, live.missingDevice)
+    }
+    /// How the microphone capture (Me) went: audio, holes filled, restarts.
+    public var micStats: MicCapture.Stats? {
+        lock.withLock { captures.first { $0.mic != nil }?.mic }?.stats
+    }
     /// How the system-audio capture (Them) went: audio, digital silence, gaps filled, restarts.
     public var systemAudio: (device: String, stats: SystemAudioCapture.Stats)? {
         guard let system = lock.withLock({ captures.first { $0.system != nil }?.system }) else { return nil }
@@ -504,6 +512,8 @@ struct Capture: Sendable {
     var missing: String?
     /// The system-audio capture, for its health stats at the end.
     var system: SystemAudioCapture?
+    /// The microphone capture, for its device and health stats at the end.
+    var mic: MicCapture?
 
     /// With `echoGate`, the mic goes through it and the system audio feeds it; `silence` sees the raw mic.
     static func start(_ sources: [Source], echoGate: EchoGate? = nil, micDevice: String? = nil,
@@ -520,7 +530,8 @@ struct Capture: Sendable {
             let missing = mic.missingDevice.map { " — \($0) isn't connected" } ?? ""
             captures.append(Capture(source: source, chunks: chunks,
                                     description: "the microphone (\(mic.deviceName)\(missing)) as \(source.label)\(gated)",
-                                    stop: { mic.stop() }, device: mic.deviceName, missing: mic.missingDevice))
+                                    stop: { mic.stop() }, device: mic.deviceName, missing: mic.missingDevice,
+                                    mic: mic))
         }
         if sources.contains(.them) {
             var observe: (@Sendable ([Int16], Double) -> Void)?
