@@ -155,6 +155,12 @@ Two **capture modes**, picked in the menu bar:
   default, and the app and CLI say so. Why it matters: a MacBook docked with the **lid closed** keeps its
   built-in mic as the default input, and that mic then delivers exact zeros — a 40-minute call on
   2026-11-20 had no Me at all while the call app used the webcam's mic.
+- **Always bound to one device — the system default too.** Left alone, the input node runs on Core
+  Audio's `CADefaultDeviceAggregate`, the default input *and* the default output together. A change of
+  output alone then rebuilds that aggregate (at the new output's rate) and the engine stops itself: on
+  2026-12-04 putting on AirPods Max 2½ minutes into a call cost the rest of the call's Me, with the Yeti
+  still connected and still the default input. So with no mic chosen, the current default input is bound
+  explicitly, and following it is done by the capture (next bullet).
 - **Tap in the device's format** (`inputNode.inputFormat(forBus: 0)`, as a standard float format) and
   convert with `AVAudioConverter` (`downmix = true`) to 16 kHz mono. The input node does no format
   conversion — asking `installTap` for 16 kHz directly crashes. After switching devices,
@@ -165,8 +171,17 @@ Two **capture modes**, picked in the menu bar:
   sends exact zeros. So the raw mic, before the echo gate (which silences on purpose), is watched: no
   sample above ±3 (≈ −80 dBFS) for **30 s** → the app shows an orange line in the overlay and posts a
   notification, the CLI prints a warning; both clear when sound comes back. Pauses in speech don't trigger
-  it. `meeting.json` records `mic: {device, missing?, silent_s}`.
-- Rebuild tap + converter on `AVAudioEngineConfigurationChange` (rate/channel changes stop the engine).
+  it. `meeting.json` records `mic: {device, missing?, silent_s, audio_s, filled_s, restarts?}`.
+- **Self-healing, like the call tap (§4.1).** A fresh engine (input node, tap, converter) is built when:
+  the engine stops itself and posts `AVAudioEngineConfigurationChange` (0.3 s to settle — a headset
+  connecting changes several things at once); the tap stops calling back or the converter gives nothing
+  for 3 s (`TapWatchdog`, backing off); the mic goes away or its nominal rate changes; the default input
+  changes, if no mic is chosen (or the chosen one is missing); the chosen mic is connected again. A
+  configuration change while the engine still runs and its tap calls back is **left alone**: a new
+  engine on a device another engine just let go of gets one ~0.1 s after starting, and restarting for it
+  restarts forever (measured: every 0.56 s). Holes are filled with silence by the host clock
+  (`GapFiller`), so Me stays in step with Them. A failed restart is retried every 2 s. Every restart and
+  a health line every 30 s go to the unified log (category `mic`).
 - **Start the mic before the call tap** — otherwise AirPods can stay in A2DP and the mic is silent.
 - **No voice processing** (`setVoiceProcessingEnabled`): it ducks all other audio, including the call,
   and can cut off another app's mic stream.

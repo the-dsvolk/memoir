@@ -6,6 +6,25 @@ tags `main` and publishes the section as the GitHub Release notes.
 
 ## Unreleased
 
+- **Me survives a headset change.** On 2026-12-04 AirPods Max went on 2½ minutes into a Teams call and
+  Me was gone for the remaining 20 minutes (`mic_s` 148.6 of 1403 s), though the Yeti stayed connected
+  and stayed the default input. With no mic chosen, the engine's input ran on Core Audio's aggregate of
+  the default input *and* output; the new output rebuilt it at another rate, the engine stopped itself,
+  and nothing restarted it — nor noticed, since the dead-mic warning only sees audio that arrives
+  (DESIGN.md §4.2).
+  - The mic is now always bound to one device (the chosen one, else the current default input), so an
+    output change can't touch it.
+  - It heals itself like Them: a fresh engine when it stops on a configuration change, stalls for 3 s,
+    its device goes away or changes rate, the default input changes (if it follows the default) or the
+    chosen mic comes back. Holes are filled with silence so Me stays in step with Them. A configuration
+    change that leaves the engine running is ignored (a new engine gets one right after starting, and
+    restarting for it looped every 0.56 s in testing).
+  - `meeting.json` `mic` gets `audio_s`, `filled_s` and `restarts`; the CLI summary lists restarts; the
+    unified log gets a `mic` category (restarts, a health line every 30 s).
+  - Verified on the Yeti with the engine force-stopped (restart after 3 s, 3.3 s filled) and a real
+    stop + configuration change (one restart in under 1 s, no loop); 14.52 s of wall time streamed as
+    14.41 s.
+
 - **Them at the right speed.** Them was read at 48 kHz whatever the output device ran at, so it came out
   at 92 % of real time on a Yeti's headphone jack (44.1 kHz, most calls since 2026-11-09) and 50 % on
   AirPods while the call app used their mic (24 kHz: 2026-11-19, 2026-12-03 — a 14-minute call became 7

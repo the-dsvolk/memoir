@@ -76,6 +76,71 @@ private func feed(_ watch: SilenceWatch, seconds: Double, noise: Bool) -> [Silen
     }
 }
 
+// MARK: - Self-healing (2026-12-04: AirPods Max on mid-call, Me gone for the rest of it)
+
+private let yeti = AudioInputDevice(id: 116, uid: "LogiGamingAudio:Generic:Blue Microphones", name: "Yeti Stereo Microphone")
+private let airPods = AudioInputDevice(id: 194, uid: "70-F9-4A-92-ED-83:input", name: "Dmitry’s AirPods Max")
+
+@Test func micFollowsTheDefaultInputOnlyWhenNoneIsChosen() {
+    // Bound to the Yeti and it's still the default input: nothing to do — even after the output moved to
+    // the AirPods (that's what stopped the engine on 2026-12-04; the configuration change handles it).
+    #expect(MicCapture.deviceProblem(bound: yeti, alive: true, followsDefault: true, defaultInput: yeti,
+                                     chosenBack: nil) == nil)
+    // The default input moved to the AirPods: follow it.
+    #expect(MicCapture.deviceProblem(bound: yeti, alive: true, followsDefault: true, defaultInput: airPods,
+                                     chosenBack: nil) == "the default input changed from Yeti Stereo Microphone to Dmitry’s AirPods Max")
+    // A chosen mic stays, whatever the default input does.
+    #expect(MicCapture.deviceProblem(bound: yeti, alive: true, followsDefault: false, defaultInput: airPods,
+                                     chosenBack: nil) == nil)
+}
+
+@Test func micRestartsWhenItsDeviceGoesOrTheChosenOneComesBack() {
+    #expect(MicCapture.deviceProblem(bound: airPods, alive: false, followsDefault: true, defaultInput: yeti,
+                                     chosenBack: nil) == "Dmitry’s AirPods Max went away")
+    // The chosen Yeti was unplugged, so the AirPods (default) record; the Yeti is back → back to it.
+    #expect(MicCapture.deviceProblem(bound: airPods, alive: true, followsDefault: true, defaultInput: airPods,
+                                     chosenBack: yeti) == "Yeti Stereo Microphone is connected again")
+    // AirPods go 48 → 24 kHz when a call app opens their mic, and an engine that keeps running would
+    // then read the wrong format. Only a change counts, not a difference from the tap's format.
+    #expect(MicCapture.deviceProblem(bound: airPods, alive: true, rate: (48000, 24000), followsDefault: true,
+                                     defaultInput: airPods, chosenBack: nil)
+            == "Dmitry’s AirPods Max's sample rate changed from 48000 to 24000 Hz")
+    #expect(MicCapture.deviceProblem(bound: yeti, alive: true, rate: (44100, 44100), followsDefault: true,
+                                     defaultInput: yeti, chosenBack: nil) == nil)
+}
+
+@Test func micSaysWhatChangedWhenTheEngineStops() {
+    #expect(MicCapture.describeChange(input: ("Yeti Stereo Microphone", "Yeti Stereo Microphone"),
+                                      output: ("Yeti Stereo Microphone", "Dmitry’s AirPods Max"))
+            == "the engine stopped on an audio configuration change (default output Yeti Stereo Microphone → Dmitry’s AirPods Max)")
+    #expect(MicCapture.describeChange(input: ("Yeti", "Yeti"), output: ("Yeti", "Yeti"))
+            == "the engine stopped on an audio configuration change")
+}
+
+@Test func storeRecordsMicHealth() throws {
+    let dir = FileManager.default.temporaryDirectory.appendingPathComponent("memoir-test-\(UUID().uuidString)")
+    defer { try? FileManager.default.removeItem(at: dir) }
+    let store = try MeetingStore(saveDir: dir, name: "Sync", sources: [.me, .them], client: "test")
+    let stats = MicCapture.Stats(seconds: 1399.96, filledSeconds: 0.84, restarts: [
+        .init(t: 149.43, reason: "the engine stopped on an audio configuration change — now on Yeti Stereo Microphone", ok: true),
+    ])
+    try store.setMic(device: "Yeti Stereo Microphone", silence: .init(silentSeconds: 0, micSeconds: 1400), capture: stats)
+    let data = try Data(contentsOf: store.folder.appendingPathComponent("meeting.json"))
+    let json = try #require(try JSONSerialization.jsonObject(with: data) as? [String: Any])
+    let mic = try #require(json["mic"] as? [String: Any])
+    #expect(mic["device"] as? String == "Yeti Stereo Microphone")
+    #expect(mic["audio_s"] as? Double == 1400)
+    #expect(mic["filled_s"] as? Double == 0.8)
+    #expect(mic["silent_s"] as? Double == 0)
+    let restarts = try #require(mic["restarts"] as? [[String: Any]])
+    #expect(restarts.first?["t"] as? Double == 149.4)
+    #expect(restarts.first?["ok"] as? Bool == true)
+    // Without capture stats (a file as input), only what was there before.
+    try store.setMic(device: "Yeti Stereo Microphone")
+    let again = try #require(try JSONSerialization.jsonObject(with: Data(contentsOf: store.folder.appendingPathComponent("meeting.json"))) as? [String: Any])
+    #expect((again["mic"] as? [String: Any])?["audio_s"] == nil)
+}
+
 // MARK: - Config
 
 @Test func configSaveKeepsCommentsAndAddsMic() throws {
