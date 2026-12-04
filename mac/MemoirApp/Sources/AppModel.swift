@@ -358,6 +358,7 @@ final class AppModel {
             recordUnrecoveredDrop()
             if let gate = session?.echoGate?.stats { try? store?.setEchoGate(gate) }
             if let mic = session?.mic { try? store?.setMic(device: mic.device, missing: mic.missing, silence: session?.micSilence?.stats) }
+            if let system = session?.systemAudio { try? store?.setSystemAudio(device: system.device, stats: system.stats) }
             try? store?.finish(serverPath: serverPath)
             lastSummary = latency.summary
             let folder = store?.folder
@@ -365,6 +366,7 @@ final class AppModel {
             if let folder { afterCall(folder) }
         case .failed(let message):
             recordUnrecoveredDrop()
+            if let system = session?.systemAudio { try? store?.setSystemAudio(device: system.device, stats: system.stats) }
             try? store?.finish(serverPath: nil)
             finish(.failed(message))
         }

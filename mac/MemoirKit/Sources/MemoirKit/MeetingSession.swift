@@ -61,6 +61,11 @@ public final class MeetingSession: @unchecked Sendable {
     public let micSilence: SilenceWatch?
     /// The microphone in use once capturing, and the chosen one if it wasn't connected.
     public var mic: (device: String, missing: String?)? { lock.withLock { micInUse } }
+    /// How the system-audio capture (Them) went: audio, digital silence, gaps filled, restarts.
+    public var systemAudio: (device: String, stats: SystemAudioCapture.Stats)? {
+        guard let system = lock.withLock({ captures.first { $0.system != nil }?.system }) else { return nil }
+        return (system.outputDeviceName, system.stats)
+    }
 
     /// How long to keep trying to reconnect — and so how much audio to hold — before giving up.
     var maxOutage: Double = 300
@@ -497,6 +502,8 @@ struct Capture: Sendable {
     /// A microphone capture: the device in use, and the chosen one if it wasn't connected.
     var device: String?
     var missing: String?
+    /// The system-audio capture, for its health stats at the end.
+    var system: SystemAudioCapture?
 
     /// With `echoGate`, the mic goes through it and the system audio feeds it; `silence` sees the raw mic.
     static func start(_ sources: [Source], echoGate: EchoGate? = nil, micDevice: String? = nil,
@@ -522,7 +529,7 @@ struct Capture: Sendable {
             let chunks = try system.start()
             captures.append(Capture(source: .them, chunks: chunks,
                                     description: "system audio (\(system.outputDeviceName), \(system.tapFormat)) as Them",
-                                    stop: { system.stop() }))
+                                    stop: { system.stop() }, system: system))
         }
         return captures
     }

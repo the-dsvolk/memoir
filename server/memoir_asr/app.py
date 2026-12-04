@@ -80,12 +80,23 @@ def create_app(settings: Settings, engine: Engine) -> FastAPI:
                     except Exception:  # client went away mid-send
                         connected = False
 
+        async def step(frames) -> None:
+            """One model step. A failed step is logged and its frames dropped — it must not end the
+            pump, or every source would go quiet for the rest of the call."""
+            try:
+                results = await loop.run_in_executor(asr, engine.step, frames)
+            except Exception:
+                log.exception("meeting %s: model step failed (%s) — skipped", start["meeting_id"],
+                              ", ".join(f"stream {f.stream_id}{' last' if f.is_last else ''}" for f in frames))
+                return
+            await emit(session.handle(results))
+
         async def pump() -> None:
             while True:
                 await audio.wait()
                 audio.clear()
                 while frames := session.ready_frames():
-                    await emit(session.handle(await loop.run_in_executor(asr, engine.step, frames)))
+                    await step(frames)
 
         pump_task = asyncio.create_task(pump())
         try:
@@ -118,11 +129,13 @@ def create_app(settings: Settings, engine: Engine) -> FastAPI:
                 pass
             # Drain what's buffered, then end every model stream (frees its pipeline state).
             while frames := session.ready_frames():
-                await emit(session.handle(await loop.run_in_executor(asr, engine.step, frames)))
+                await step(frames)
             if frames := session.final_frames():
-                await emit(session.handle(await loop.run_in_executor(asr, engine.step, frames)))
+                await step(frames)
             await emit(session.flush_partials())
             store.close()
+            for line in session.summary():
+                log.info(line)
             log.info("meeting %s stopped -> %s", start["meeting_id"], store.path)
             if connected:
                 await send(ws, {"type": "stopped", "path": str(store.path.relative_to(settings.data_dir))})

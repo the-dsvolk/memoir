@@ -33,26 +33,73 @@ public enum MemoirError: Error, CustomStringConvertible {
 }
 
 /// Converts any PCM buffer to 16 kHz mono Int16. Keeps resampler state between calls, so feed one
-/// continuous stream per converter. Not thread-safe: use it from one thread (the audio tap).
+/// continuous stream per converter. Not thread-safe: use it from one thread (the audio tap); `stats`
+/// can be read from anywhere.
+///
+/// It heals itself: an `AVAudioConverter` that fails, or stops giving output for audio it is given, is
+/// built again (and the buffer converted again), so one bad call can't silence a source for the rest of
+/// the meeting — a suspect in the 2026-12-03 call that lost Them after 30 minutes.
 public final class PCMConverter: @unchecked Sendable {
     public static let outputFormat = AVAudioFormat(
         commonFormat: .pcmFormatInt16, sampleRate: Double(Wire.sampleRate), channels: 1, interleaved: true)!
 
-    private let converter: AVAudioConverter
-    private let ratio: Double
-
-    public init(inputFormat: AVAudioFormat) throws {
-        guard let converter = AVAudioConverter(from: inputFormat, to: Self.outputFormat) else {
-            throw MemoirError.converter(inputFormat.description)
-        }
-        converter.downmix = true
-        self.converter = converter
-        self.ratio = Self.outputFormat.sampleRate / inputFormat.sampleRate
+    public struct Stats: Sendable, Equatable {
+        /// Calls that came back with `.error`.
+        public var errors = 0
+        /// Times the converter was built again.
+        public var rebuilds = 0
+        public var lastError: String?
     }
 
+    /// Input buffers in a row with audio but no output before the converter is rebuilt.
+    static let maxEmptyRun = 50
+
+    public let inputFormat: AVAudioFormat
+    private var converter: AVAudioConverter
+    private let ratio: Double
+    private var emptyRun = 0
+    private let lock = NSLock()  // guards `counts` only
+    private var counts = Stats()
+
+    public init(inputFormat: AVAudioFormat) throws {
+        self.inputFormat = inputFormat
+        converter = try Self.make(inputFormat)
+        ratio = Self.outputFormat.sampleRate / inputFormat.sampleRate
+    }
+
+    public var stats: Stats { lock.withLock { counts } }
+
     public func convert(_ buffer: AVAudioPCMBuffer) -> [Int16] {
+        switch attempt(buffer) {
+        case .success(let samples):
+            if samples.isEmpty, buffer.frameLength > 0 {
+                emptyRun += 1
+                if emptyRun >= Self.maxEmptyRun {
+                    emptyRun = 0
+                    rebuild(because: "no output for \(Self.maxEmptyRun) buffers in a row")
+                }
+            } else {
+                emptyRun = 0
+            }
+            return samples
+        case .failure(let error):
+            lock.withLock {
+                counts.errors += 1
+                counts.lastError = error
+            }
+            rebuild(because: error)
+            if case .success(let samples) = attempt(buffer) { return samples }
+            return []
+        }
+    }
+
+    private enum Outcome { case success([Int16]), failure(String) }
+
+    private func attempt(_ buffer: AVAudioPCMBuffer) -> Outcome {
         let capacity = AVAudioFrameCount((Double(buffer.frameLength) * ratio).rounded(.up)) + 64
-        guard let output = AVAudioPCMBuffer(pcmFormat: Self.outputFormat, frameCapacity: capacity) else { return [] }
+        guard let output = AVAudioPCMBuffer(pcmFormat: Self.outputFormat, frameCapacity: capacity) else {
+            return .failure("couldn't allocate a \(capacity)-frame output buffer")
+        }
         nonisolated(unsafe) let input = buffer
         nonisolated(unsafe) var supplied = false
         var error: NSError?
@@ -65,8 +112,33 @@ public final class PCMConverter: @unchecked Sendable {
             inputStatus.pointee = .haveData
             return input
         }
-        guard status != .error, let channel = output.int16ChannelData else { return [] }
-        return Array(UnsafeBufferPointer(start: channel[0], count: Int(output.frameLength)))
+        if status == .error {
+            return .failure(error.map { "\($0.domain) \($0.code): \($0.localizedDescription)" } ?? "conversion failed")
+        }
+        guard let channel = output.int16ChannelData else { return .failure("no Int16 output channel") }
+        return .success(Array(UnsafeBufferPointer(start: channel[0], count: Int(output.frameLength))))
+    }
+
+    private func rebuild(because reason: String) {
+        let format = inputFormat.description
+        guard let fresh = try? Self.make(inputFormat) else {
+            Log.converter.error("converter from \(format, privacy: .public) failed (\(reason, privacy: .public)) and couldn't be rebuilt")
+            return
+        }
+        converter = fresh
+        let n = lock.withLock { () -> Int in
+            counts.rebuilds += 1
+            return counts.rebuilds
+        }
+        Log.converter.error("converter rebuilt (#\(n)): \(reason, privacy: .public) — from \(format, privacy: .public)")
+    }
+
+    private static func make(_ format: AVAudioFormat) throws -> AVAudioConverter {
+        guard let converter = AVAudioConverter(from: format, to: outputFormat) else {
+            throw MemoirError.converter(format.description)
+        }
+        converter.downmix = true
+        return converter
     }
 }
 

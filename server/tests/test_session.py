@@ -104,6 +104,101 @@ class MessageTest(unittest.TestCase):
         self.assertEqual((msg["type"], msg["seg"], msg["text"]), ("final", 0, "unfinished thought"))
 
 
+class HealthTest(unittest.TestCase):
+    """A stream that hears speech and says nothing is reset (the 2026-12-03 call lost Them after 30 min)."""
+
+    def feed(self, s, seconds, value=3000, source="me", results=None):
+        """Feed `seconds` of audio frame by frame; the model answers each step with `results(stream_id)`."""
+        out = []
+        start = s.sources[source].next_offset
+        for i in range(round(seconds * 16000 / FRAME)):
+            s.ingest(source, start + i * FRAME, pcm(FRAME, value))
+            while frames := s.ready_frames():
+                out.extend(frames)
+                for f in frames:
+                    r = results(f) if results else None
+                    if r is not None:
+                        s.handle([r])
+        return out
+
+    def test_loud_audio_without_text_resets_the_stream(self):
+        s = session()
+        frames = self.feed(s, 40)
+        closing = [f for f in frames if f.is_last]
+        self.assertEqual(len(closing), 1)
+        self.assertEqual(closing[0].stream_id, 1)
+        after = frames[next(i for i, f in enumerate(frames) if f is closing[0]) + 1]
+        self.assertEqual((after.stream_id, after.is_first, after.is_last), (2, True, False))
+        self.assertEqual(s.sources["me"].resets, 1)
+        self.assertEqual(s.sources["me"].stall_limit, 60.0)  # backs off: music isn't speech
+
+    def test_text_keeps_the_stream(self):
+        s = session()
+        n = itertools.count()
+        self.feed(s, 120, results=lambda f: StepResult(f.stream_id, f"word {next(n) // 5}", "", None, None))
+        self.assertEqual(s.sources["me"].resets, 0)
+
+    def test_quiet_audio_never_resets(self):
+        s = session()
+        self.feed(s, 120, value=10)  # about −70 dBFS: a quiet line, not speech
+        self.assertEqual(s.sources["me"].resets, 0)
+
+    def test_new_stream_times_are_in_call_time(self):
+        s = session()
+        frames = self.feed(s, 40)
+        base = s._by_stream[2][1]
+        self.assertGreater(base, 29)
+        msgs = s.handle([StepResult(2, "", "Back again", 1.0, 2.0)])
+        final = next(m for m in msgs if m["type"] == "final")
+        self.assertEqual((final["t0"], final["t1"]), (round(base + 1.0, 2), round(base + 2.0, 2)))
+        self.assertTrue(any(f.stream_id == 2 for f in frames))
+
+    def test_reset_stream_keeps_its_open_partial(self):
+        s = session()
+        s.handle([StepResult(1, "half a sentence", "", None, None)])
+        s.sources["me"].loud_without_text = 0
+        s.sources["me"].reset_pending = True
+        (closing,) = s.ready_frames()
+        self.assertTrue(closing.is_last)
+        msgs = s.handle([StepResult(1, "half a sentence", "", None, None)])
+        finals = [m for m in msgs if m["type"] == "final"]
+        self.assertEqual([m["text"] for m in finals], ["half a sentence"])
+        self.assertNotIn(1, s._by_stream)  # the old stream is forgotten
+
+    def test_stats_and_gaps_are_logged(self):
+        s = session(("me", "them"))
+        with self.assertLogs("memoir_asr.session", level="INFO") as logs:
+            s.ingest("them", 0, pcm(1600))
+            s.ingest("them", 5 * 16000, pcm(1600))  # 5 s hole
+            for i in range(0, 61 * 16000, 16000):
+                s.ingest("me", i, pcm(16000))
+        text = "\n".join(logs.output)
+        self.assertIn("them: 4.9 s of no audio", text)
+        self.assertIn("them @60s: received 0.2 s (gaps 4.9 s, 54.9 s behind)", text)
+        self.assertIn("behind", text)
+        self.assertIn("me @60s: received 60.0 s", text)
+
+
+    def test_a_source_at_the_wrong_rate_is_warned_about(self):
+        # 2026-12-03: Them came at 30 s per minute (24 kHz AirPods read as 48 kHz) while Me was on time.
+        s = session(("me", "them"))
+        with self.assertLogs("memoir_asr.session", level="INFO") as logs:
+            for i in range(61):
+                s.ingest("me", i * 16000, pcm(16000))
+                s.ingest("them", i * 8000, pcm(8000))
+        warnings = [r for r in logs.records if r.levelname == "WARNING"]
+        self.assertEqual(len(warnings), 1)
+        self.assertRegex(warnings[0].getMessage(), r"them is falling behind: 29\.5 s of audio for 60 s of call \(49%\)")
+
+    def test_sources_on_time_are_not_warned_about(self):
+        s = session(("me", "them"))
+        with self.assertLogs("memoir_asr.session", level="INFO") as logs:
+            for i in range(121):
+                s.ingest("me", i * 16000, pcm(16000))
+                s.ingest("them", i * 16000 + 4000, pcm(16000))  # a quarter second apart is fine
+        self.assertFalse([r for r in logs.records if r.levelname == "WARNING"])
+
+
 class ProtocolTest(unittest.TestCase):
     def test_frame_header(self):
         source, offset, data = parse_audio_frame(HEADER.pack(1, 12345) + pcm(4))
