@@ -352,8 +352,8 @@ default = false
 ```
 
 **The local Summary** (`mac/steps/summary_qwen.py`, standard-library Python 3.9 with its prompts in
-`mac/steps/prompts/`) calls `qwen3.8-judge` on the Spark's vLLM (OpenAI API, port 8000; away from home
-through an SSH tunnel to that port, like the one for 8770 — hence `127.0.0.1:18000` below) with thinking at **medium** effort — `xhigh` can
+`mac/steps/prompts/`) calls `judge` (the Spark's alias for its judge model: Qwen4-35B-A3B since 2026-12-28, Qwen3.8-27B before) on the Spark's vLLM (OpenAI API, port 8000; away from home
+through an SSH tunnel to that port, like the one for 8770 — hence `127.0.0.1:18000` below) with thinking at **high** effort (Qwen4 has no medium; `MEMOIR_LLM_EFFORT` is checked against low/high/xhigh) — `xhigh` can
 spend its whole token budget thinking and never answer. Two passes:
 
 1. **Summary:** the Summary prompt, adapted for a model with no tools, plus `meeting.json`,

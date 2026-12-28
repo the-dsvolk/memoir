@@ -16,8 +16,9 @@ the check results, the thinking and the timings go to <call>/pipeline/summary/.
 
 Environment (all optional):
   MEMOIR_LLM_URL      base URL of the server   (default http://spark-0e81.local:8000/v1)
-  MEMOIR_LLM_MODEL    model name               (default qwen3.8-judge)
-  MEMOIR_LLM_EFFORT   low | medium | xhigh     (default medium; xhigh can think until it runs out of tokens)
+  MEMOIR_LLM_MODEL    model name               (default judge: the Spark's alias for its current judge model)
+  MEMOIR_LLM_EFFORT   low | high | xhigh       (default high; Qwen4 has no medium; xhigh can think until it runs
+                                                out of tokens)
   MEMOIR_ME_NAME      who "Me" is, e.g. "Dmitry Volkov" (default: none, the summary says "Me")
 
 Standard library only; runs on macOS's /usr/bin/python3 (3.9).
@@ -39,12 +40,15 @@ HERE = Path(__file__).resolve().parent
 PROMPTS = HERE / "prompts"
 
 URL = os.environ.get("MEMOIR_LLM_URL", "http://spark-0e81.local:8000/v1").rstrip("/")
-MODEL = os.environ.get("MEMOIR_LLM_MODEL", "qwen3.8-judge")
-EFFORT = os.environ.get("MEMOIR_LLM_EFFORT", "medium")
+MODEL = os.environ.get("MEMOIR_LLM_MODEL", "judge")
+EFFORT = os.environ.get("MEMOIR_LLM_EFFORT", "high").strip().lower()
+EFFORTS = ("low", "high", "xhigh")  # Qwen4 (the judge since 2026-12-28) rejects "medium" with HTTP 400
 ME_NAME = os.environ.get("MEMOIR_ME_NAME", "").strip()
 
-PASS1_MAX_TOKENS = 32000
-PASS2_MAX_TOKENS = 40000
+# Thinking + answer. Qwen4 at high used ~29K thinking tokens on a 42K-char transcript (2026-12-28), too close to
+# the old 32000; the server's context (262144) leaves room for both passes at 64000.
+PASS1_MAX_TOKENS = 64000
+PASS2_MAX_TOKENS = 64000
 REQUEST_TIMEOUT = 1800  # seconds per pass; the step's own timeout (pipeline.toml) covers the whole run
 
 FOLLOW_UP_LINE = "Follow-up: not researched (local model, no tools)"
@@ -228,6 +232,8 @@ def parse_check(raw):
 # ---- the step -------------------------------------------------------------------------------------------
 
 def run(call, extras, record):
+    if EFFORT not in EFFORTS:
+        raise StepError("MEMOIR_LLM_EFFORT is {!r}; use one of {} (Qwen4 has no medium)".format(EFFORT, ", ".join(EFFORTS)))
     transcript = read(call, "transcript.txt")
     if not transcript:
         raise StepError("no transcript.txt in {} (or it is empty)".format(call))
