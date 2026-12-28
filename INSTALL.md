@@ -267,7 +267,7 @@ after Ctrl-C, or any time with `memoir process` (DESIGN.md §4.8). They're liste
 
 | Step | Runs | Makes |
 |---|---|---|
-| **Summary** | `mac/steps/summary_qwen.py <call>` — Qwen (`qwen3.8-judge`) on the Spark, two passes: a draft, then a check of every decision, action item and confirmed note against the transcript. Local: nothing leaves your network, no key needed. About 15 min for a 45-min call | `summary.md` in the call folder: summary, decisions, action items, your notes expanded; the draft, checks and timings in `<call>/pipeline/summary/` |
+| **Summary** | `mac/steps/summary_qwen.py <call>` — Qwen (`judge`, Qwen4-35B-A3B since 2026-12-28) on the Spark, two passes: a draft, then a check of every decision, action item and confirmed note against the transcript. Local: nothing leaves your network, no key needed. About 15 min for a 45-min call | `summary.md` in the call folder: summary, decisions, action items, your notes expanded; the draft, checks and timings in `<call>/pipeline/summary/` |
 | **Google Doc** | `~/.claude/skills/md-to-gdoc/create_gdoc.sh <call>/summary.md "<name> — <date>"` | a new Google Doc in My Drive; its link is shown in the app |
 
 ### 1. Set it up

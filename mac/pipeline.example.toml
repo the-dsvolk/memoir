@@ -25,7 +25,7 @@ id = "summary"
 label = "Summary"
 description = "Qwen on the Spark writes summary.md: the summary, decisions, action items, and your notes expanded and checked against the transcript. Nothing leaves your network."
 run = ["/usr/bin/python3", "-I", "~/Git/the-dsvolk/memoir/mac/steps/summary_qwen.py", "{call}"]
-env = { MEMOIR_LLM_URL = "http://spark-0e81.local:8000/v1", MEMOIR_LLM_MODEL = "qwen3.8-judge", MEMOIR_LLM_EFFORT = "medium", MEMOIR_ME_NAME = "<your name>" }
+env = { MEMOIR_LLM_URL = "http://spark-0e81.local:8000/v1", MEMOIR_LLM_MODEL = "judge", MEMOIR_LLM_EFFORT = "high", MEMOIR_ME_NAME = "<your name>" }
 outputs = ["summary.md"]
 remote = false   # stays on your network — runs on "Keep local only" calls too
 default = true   # ticked in New Call
