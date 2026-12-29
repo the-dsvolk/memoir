@@ -145,17 +145,24 @@ cd ~/GitHub/the-dsvolk/memoir/server
 
 ## Mac client
 
-### 1. Build
+### 1. Build and install
 
 ```bash
-scripts/build-cli.sh              # → mac/MemoirKit/.build/release/memoir, version stamped in
-cd mac/MemoirKit
-swift test                        # 42 tests
-.build/release/memoir --version   # memoir 0.2.0+3 (3005f27) — build, commit, date, wire protocol
+scripts/build-cli.sh              # builds it with the version stamped in; prints → <path>/memoir
+(cd mac/MemoirKit && swift test)  # 67 tests
+mkdir -p ~/.local/bin
+cp "$(cd mac/MemoirKit && swift build -c release --show-bin-path)/memoir" ~/.local/bin/memoir
+memoir --version                  # memoir 0.2.0+17 (bbe7235) — build, commit, date, wire protocol
 ```
 
 `scripts/build-cli.sh` is `swift build -c release` plus the version from git embedded in the binary
-(DESIGN.md §9.1); a plain `swift build` works the same but says `memoir dev`.
+(DESIGN.md §9.1); a plain `swift build` works the same but says `memoir dev`. Where the binary lands
+depends on the Swift version — `.build/release/memoir` up to Swift 6.1, `.build/out/Products/Release/memoir`
+with Swift 6.4 — so take the path from `--show-bin-path` (or the `→` line) rather than hard-coding it.
+
+The copy in `~/.local/bin` (on PATH) is what `memoir` runs everywhere else in this doc. It **doesn't
+update itself**: rebuild and copy it again whenever `mac/MemoirKit` changes — see
+[Updating this Mac](#updating-this-mac).
 
 ### 2. Copy the token from the Spark
 
@@ -167,13 +174,13 @@ scp spark-0e81.local:.config/memoir/token ~/.config/memoir/token && chmod 600 ~/
 ### 3. Listen
 
 ```bash
-.build/release/memoir listen --name "Weekly sync"            # microphone; Ctrl-C to stop
-.build/release/memoir listen --source system                 # what the Mac plays (YouTube, a call, …) as "Them"
-.build/release/memoir listen --source mic+system \
+memoir listen --name "Weekly sync"                           # microphone; Ctrl-C to stop
+memoir listen --source system                                # what the Mac plays (YouTube, a call, …) as "Them"
+memoir listen --source mic+system \
     --name "Weekly sync" --prep "Attendees: Alice, Bob"      # both, labelled Me: / Them: — use headphones
-.build/release/memoir listen --prep-file agenda.md           # prep from a file (attendees, agenda, docs…)
-.build/release/memoir listen --save-audio                    # also keep the audio, one WAV per source
-.build/release/memoir listen --input meeting.wav --no-record # stream a file in real time, no call folder
+memoir listen --prep-file agenda.md                          # prep from a file (attendees, agenda, docs…)
+memoir listen --save-audio                                   # also keep the audio, one WAV per source
+memoir listen --input meeting.wav --no-record                # stream a file in real time, no call folder
 ```
 
 Every call is recorded in its own folder — `~/memoir/2026-10-18_weekly-sync/` with `transcript.txt`,
@@ -220,8 +227,13 @@ along too. Tapping a single app (Zoom, Teams, a browser) comes with M2.
 cd mac/MemoirApp
 xcodegen generate
 xcodebuild -project Memoir.xcodeproj -scheme Memoir -configuration Debug -derivedDataPath build build
-open build/Build/Products/Debug/Memoir.app      # or copy it to /Applications first
+rm -rf /Applications/Memoir.app && ditto build/Build/Products/Debug/Memoir.app /Applications/Memoir.app
+open -a /Applications/Memoir.app
 ```
+
+Run it from `/Applications`, not from the build folder: a rebuild replaces the binary under a running
+app (and can get it killed mid-call). The copy keeps its "Memoire Dev" signature, so the Microphone /
+System Audio grants carry over. To update it later, see [Updating this Mac](#updating-this-mac).
 
 The app lives in the **menu bar** (a waveform icon; a red dot while recording) — no Dock icon.
 
@@ -259,6 +271,47 @@ On first use macOS asks **for Memoir itself** (separately from your terminal): *
 **System Audio Recording** (Privacy & Security › Screen & System Audio Recording › *System Audio
 Recording Only*; restart Memoir after granting) and **Local Network**.
 
+## Updating this Mac
+
+The CLI and the app are **separate copies** of the same code (`~/.local/bin/memoir` and
+`/Applications/Memoir.app`); nothing updates them, and rebuilding one doesn't touch the other. Update
+both **after every merge that touches `mac/`**, not only on releases — otherwise they drift (on
+2026-12-28 the app was at build 59 while the CLI was still at build 55, missing the mic self-heal).
+
+Do it **between calls**: quit Memoir first and check that nothing is recording (`pgrep -fl memoir`).
+
+```bash
+cd ~/Git/the-dsvolk/memoir
+git switch main && git pull --ff-only
+
+# CLI — keeps the old binary as memoir.bak-YYYYMMDD
+scripts/build-cli.sh
+(cd mac/MemoirKit && swift test)
+cp -p ~/.local/bin/memoir ~/.local/bin/memoir.bak-$(date +%Y%m%d)
+cp "$(cd mac/MemoirKit && swift build -c release --show-bin-path)/memoir" ~/.local/bin/memoir
+
+# App (Mac app step 2, with Memoir quit)
+osascript -e 'quit app "Memoir"'
+(cd mac/MemoirApp && xcodegen generate &&
+ xcodebuild -project Memoir.xcodeproj -scheme Memoir -configuration Debug -derivedDataPath build build)
+rm -rf /Applications/Memoir.app && ditto mac/MemoirApp/build/Build/Products/Debug/Memoir.app /Applications/Memoir.app
+open -a /Applications/Memoir.app
+```
+
+Check they match — the same build number and commit:
+
+```bash
+memoir --version | head -2
+defaults read /Applications/Memoir.app/Contents/Info.plist CFBundleVersion   # or About Memoir
+```
+
+What else a merge can need:
+- **Pipeline steps** (`mac/steps/*.py`) run straight from this checkout (`pipeline.toml` points at
+  `~/Git/the-dsvolk/memoir/mac/steps/…`), so the `git pull` is enough. New settings in
+  `mac/pipeline.example.toml` have to be copied into `~/.config/memoir/pipeline.toml` by hand.
+- **Server** (`server/`): on the Spark, `git pull` and restart memoir-asr (Server step 6) — between
+  calls; it takes ~40 s to load the model and cuts off a live call.
+
 ## After the call (pipeline)
 
 Steps that run **on the Mac** once a call is saved — by Memoir.app when you stop, by `memoir listen`
@@ -290,7 +343,7 @@ Each step runs through **your login shell** (`bash -l` here), so it sees the sam
 
 ### 2. Check it
 
-With the CLI from the Mac client build (`mac/MemoirKit/.build/release/memoir`):
+With the installed CLI (Mac client step 1):
 
 ```bash
 memoir process ~/memoir/2026-10-18_weekly-sync --list   # steps, what's been done, links
